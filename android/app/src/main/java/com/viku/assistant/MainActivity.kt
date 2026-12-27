@@ -11,7 +11,6 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
-import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -26,6 +25,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
@@ -42,6 +42,21 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun makeCall(phone: String): Boolean {
             return VikuActionExecutor.makeCall(this@MainActivity, phone)
+        }
+
+        @JavascriptInterface
+        fun findContact(name: String): String {
+            return VikuActionExecutor.findContactNumber(this@MainActivity, name)
+        }
+
+        @JavascriptInterface
+        fun syncContacts(contactsJson: String) {
+            VikuActionExecutor.saveContactsJson(this@MainActivity, contactsJson)
+        }
+
+        @JavascriptInterface
+        fun getBatteryPercent(): Int {
+            return VikuActionExecutor.getBatteryPercent(this@MainActivity)
         }
 
         @JavascriptInterface
@@ -66,28 +81,87 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun showIsland(mode: String, text: String) {
-            VikuDynamicIslandService.show(this@MainActivity, mode, text)
+            if (!VikuForegroundService.isAppVisible) {
+                VikuDynamicIslandService.show(this@MainActivity, mode, text)
+            }
         }
 
         @JavascriptInterface
         fun speak(text: String) {
-            val svc = Intent(this@MainActivity, VikuForegroundService::class.java).apply {
-                action = VikuForegroundService.ACTION_SPEAK
+            sendServiceAction(VikuForegroundService.ACTION_SPEAK) {
                 putExtra(VikuForegroundService.EXTRA_SPEAK_TEXT, text)
             }
-            try {
-                startService(svc)
-            } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface
+        fun startManualListen() {
+            sendServiceAction(VikuForegroundService.ACTION_LISTEN)
+        }
+
+        @JavascriptInterface
+        fun stopListening() {
+            sendServiceAction(VikuForegroundService.ACTION_STOP_LISTEN)
+        }
+
+        @JavascriptInterface
+        fun setWakeWordEnabled(enabled: Boolean) {
+            if (enabled) ensureOverlayPermissionOnce()
+            sendServiceAction(VikuForegroundService.ACTION_SET_WAKE) {
+                putExtra(VikuForegroundService.EXTRA_WAKE_ENABLED, enabled)
+            }
         }
 
         @JavascriptInterface
         fun startBackgroundService() {
-            val svc = Intent(this@MainActivity, VikuForegroundService::class.java)
+            sendServiceAction(null)
+        }
+    }
+
+    private fun sendServiceAction(action: String?, configure: (Intent.() -> Unit)? = null) {
+        val hasMic = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            requestRuntimePermissions()
+            return
+        }
+        val svc = Intent(this, VikuForegroundService::class.java).apply {
+            if (action != null) this.action = action
+            configure?.invoke(this)
+        }
+        try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(svc)
             } else {
                 startService(svc)
             }
+        } catch (_: Exception) {}
+    }
+
+    private fun ensureOverlayPermissionOnce() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            val prefs = getSharedPreferences("viku_prefs", MODE_PRIVATE)
+            if (!prefs.getBoolean("asked_overlay", false)) {
+                prefs.edit().putBoolean("asked_overlay", true).apply()
+                val overlayIntent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                try { startActivity(overlayIntent) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun pushEventToWebView(type: String, value: String = "", level: Float = 0f) {
+        if (!::webView.isInitialized) return
+        val json = JSONObject().apply {
+            put("type", type)
+            put("value", value)
+            put("level", level.toDouble())
+        }.toString()
+        val js = "window.__vikuNativeEvent && window.__vikuNativeEvent($json);"
+        runOnUiThread {
+            try { webView.evaluateJavascript(js, null) } catch (_: Exception) {}
         }
     }
 
@@ -95,17 +169,24 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Allow Siri-style response over lock screen when triggered
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+
         WindowCompat.setDecorFitsSystemWindows(window, true)
         window.statusBarColor = Color.parseColor("#06070B")
         window.navigationBarColor = Color.parseColor("#06070B")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        // Serve bundled React app 100% locally — ZERO "Webpage not available" error!
         assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
 
-        requestRuntimePermissions()
+        VikuForegroundService.uiCallback = { type, value, level ->
+            pushEventToWebView(type, value, level)
+        }
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#06070B"))
@@ -121,13 +202,7 @@ class MainActivity : AppCompatActivity() {
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             }
 
-            webChromeClient = object : WebChromeClient() {
-                override fun onPermissionRequest(request: PermissionRequest) {
-                    runOnUiThread {
-                        request.grant(request.resources)
-                    }
-                }
-            }
+            webChromeClient = WebChromeClient()
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -155,17 +230,13 @@ class MainActivity : AppCompatActivity() {
                     val scheme = uri.scheme?.lowercase() ?: return false
 
                     if (scheme in listOf("tel", "sms", "mailto", "intent")) {
-                        try {
-                            startActivity(Intent(Intent.ACTION_VIEW, uri))
-                        } catch (_: Exception) {}
+                        try { startActivity(Intent(Intent.ACTION_VIEW, uri)) } catch (_: Exception) {}
                         return true
                     }
 
                     val host = uri.host?.lowercase() ?: ""
                     if (scheme in listOf("http", "https") && host != "appassets.androidplatform.net") {
-                        try {
-                            startActivity(Intent(Intent.ACTION_VIEW, uri))
-                        } catch (_: Exception) {}
+                        try { startActivity(Intent(Intent.ACTION_VIEW, uri)) } catch (_: Exception) {}
                         return true
                     }
                     return false
@@ -182,45 +253,44 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(webView)
-        startVikuServicesIfPermitted()
+        requestRuntimePermissions()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    moveTaskToBack(true)
-                }
+                if (webView.canGoBack()) webView.goBack() else moveTaskToBack(true)
             }
         })
     }
 
-    private fun startVikuServicesIfPermitted() {
-        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (hasMic) {
-            val svc = Intent(this, VikuForegroundService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(svc)
-            } else {
-                startService(svc)
-            }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val pendingCmd = intent.getStringExtra("viku_pending_command")
+        if (!pendingCmd.isNullOrBlank()) {
+            pushEventToWebView("command", pendingCmd)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-            val overlayIntent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
-            )
-            try { startActivity(overlayIntent) } catch (_: Exception) {}
-        } else {
-            VikuDynamicIslandService.show(this, "idle", "Viku", 0L)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        VikuForegroundService.isAppVisible = true
+        // Always hide system floating overlay while the Viku app itself is open
+        VikuDynamicIslandService.hide(this)
+        VikuForegroundService.uiCallback = { type, value, level ->
+            pushEventToWebView(type, value, level)
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        VikuForegroundService.isAppVisible = false
     }
 
     private fun requestRuntimePermissions() {
         val needed = mutableListOf(
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.CAMERA,
-            Manifest.permission.CALL_PHONE
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_CONTACTS
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -233,12 +303,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 101) startVikuServicesIfPermitted()
-    }
-
     override fun onDestroy() {
+        if (VikuForegroundService.uiCallback != null) {
+            VikuForegroundService.uiCallback = null
+        }
         webView.destroy()
         super.onDestroy()
     }

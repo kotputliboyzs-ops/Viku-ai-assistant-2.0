@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getNativeBridge, NativeSpeechEvent } from '../utils/nativeBridge';
 
 interface SpeechRecognitionEventLike {
   resultIndex: number;
@@ -70,8 +71,68 @@ export function useVikuSpeech({
     return w.SpeechRecognition || w.webkitSpeechRecognition || null;
   }, []);
 
+  // Bridge native Android SpeechRecognizer events (SINGLE mic owner — zero conflict!)
   useEffect(() => {
-    if (!getCtor()) setSupported(false);
+    const native = getNativeBridge();
+    if (!native) {
+      if (!getCtor()) setSupported(false);
+      return;
+    }
+
+    setSupported(true);
+    const w = window as unknown as {
+      __vikuNativeEvent?: (ev: NativeSpeechEvent) => void;
+      __vikuNativeRms?: number;
+    };
+
+    w.__vikuNativeEvent = (ev: NativeSpeechEvent) => {
+      if (!ev) return;
+      if (ev.type === 'rms') {
+        w.__vikuNativeRms = typeof ev.level === 'number' ? ev.level : 0;
+        return;
+      }
+      if (ev.type === 'wake') {
+        setSpeechError(null);
+        setIsListening(true);
+        setInterimText('Haan, bolo...');
+        onWakeRef.current();
+        return;
+      }
+      if (ev.type === 'state') {
+        if (ev.value === 'listening') {
+          setSpeechError(null);
+          setIsListening(true);
+        } else if (ev.value === 'idle') {
+          setIsListening(false);
+          setInterimText('');
+          w.__vikuNativeRms = 0;
+        }
+        return;
+      }
+      if (ev.type === 'partial') {
+        setIsListening(true);
+        setInterimText(ev.value || '');
+        return;
+      }
+      if (ev.type === 'command') {
+        const text = (ev.value || '').trim();
+        setIsListening(false);
+        setInterimText('');
+        w.__vikuNativeRms = 0;
+        if (text) onCommandRef.current(text);
+        return;
+      }
+      if (ev.type === 'error') {
+        setIsListening(false);
+        setInterimText('');
+        w.__vikuNativeRms = 0;
+        if (ev.value) setSpeechError(ev.value);
+      }
+    };
+
+    return () => {
+      delete w.__vikuNativeEvent;
+    };
   }, [getCtor]);
 
   const clearRestart = () => {
@@ -82,6 +143,13 @@ export function useVikuSpeech({
   };
 
   const stopAll = useCallback(() => {
+    const native = getNativeBridge();
+    if (native?.stopListening) {
+      native.stopListening();
+      setIsListening(false);
+      setInterimText('');
+      return;
+    }
     clearRestart();
     manualActiveRef.current = false;
     wakeArmedRef.current = false;
@@ -100,6 +168,16 @@ export function useVikuSpeech({
 
   const startSession = useCallback(
     (mode: 'manual' | 'wake') => {
+      const native = getNativeBridge();
+      if (native) {
+        if (mode === 'manual' && native.startManualListen) {
+          setSpeechError(null);
+          setIsListening(true);
+          native.startManualListen();
+        }
+        return;
+      }
+
       const Ctor = getCtor();
       if (!Ctor) {
         setSupported(false);
@@ -150,7 +228,6 @@ export function useVikuSpeech({
           return;
         }
 
-        // Continuous wake-word mode
         const hasWake = WAKE_REGEX.test(combined);
         if (hasWake && !wakeArmedRef.current) {
           wakeArmedRef.current = true;
@@ -221,6 +298,13 @@ export function useVikuSpeech({
 
   // Sync continuous wake-word toggle
   useEffect(() => {
+    const native = getNativeBridge();
+    if (native) {
+      native.setWakeWordEnabled?.(wakeWordEnabled);
+      if (wakeWordEnabled) native.startBackgroundService?.();
+      return;
+    }
+
     if (wakeWordEnabled) {
       if (!manualActiveRef.current && !pausedForSpeakingRef.current) {
         startSession('wake');
@@ -240,6 +324,7 @@ export function useVikuSpeech({
   const pauseForSpeech = useCallback(
     (paused: boolean) => {
       pausedForSpeakingRef.current = paused;
+      if (getNativeBridge()) return; // Native service handles TTS/mic handoff itself!
       if (paused) {
         if (recRef.current) {
           try {

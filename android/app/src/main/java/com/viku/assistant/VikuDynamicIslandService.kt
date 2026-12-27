@@ -22,8 +22,18 @@ class VikuDynamicIslandService : Service() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_TEXT = "text"
         const val EXTRA_AUTO_HIDE_MS = "auto_hide_ms"
+        const val MODE_HIDE = "hide"
 
-        fun show(ctx: Context, mode: String, text: String, autoHideMs: Long = 4500L) {
+        fun show(ctx: Context, mode: String, text: String, autoHideMs: Long = 3500L) {
+            if (mode == MODE_HIDE || mode == "idle") {
+                hide(ctx)
+                return
+            }
+            // Never overlap the overlay pill while the Viku app itself is visible!
+            if (VikuForegroundService.isAppVisible) {
+                hide(ctx)
+                return
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) {
                 return
             }
@@ -32,15 +42,20 @@ class VikuDynamicIslandService : Service() {
                 putExtra(EXTRA_TEXT, text)
                 putExtra(EXTRA_AUTO_HIDE_MS, autoHideMs)
             }
-            ctx.startService(intent)
+            try { ctx.startService(intent) } catch (_: Exception) {}
+        }
+
+        fun hide(ctx: Context) {
+            try { ctx.stopService(Intent(ctx, VikuDynamicIslandService::class.java)) } catch (_: Exception) {}
         }
     }
 
     private lateinit var windowManager: WindowManager
     private var rootView: IslandView? = null
     private val handler = Handler(Looper.getMainLooper())
-    private val collapseRunnable = Runnable {
-        rootView?.setState("idle", "Viku")
+    private val hideRunnable = Runnable {
+        removeOverlay()
+        stopSelf()
     }
 
     override fun onCreate() {
@@ -49,7 +64,15 @@ class VikuDynamicIslandService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val mode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_HIDE
+        if (mode == MODE_HIDE || mode == "idle" || VikuForegroundService.isAppVisible) {
+            removeOverlay()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            removeOverlay()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -57,10 +80,19 @@ class VikuDynamicIslandService : Service() {
         if (rootView == null) {
             val view = IslandView(this)
             view.setOnClickListener {
+                // Tapping active overlay opens Viku and dismisses the floating pill
                 val launch = Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 startActivity(launch)
+                removeOverlay()
+                stopSelf()
+            }
+            view.setOnLongClickListener {
+                // Long press dismisses overlay immediately
+                removeOverlay()
+                stopSelf()
+                true
             }
 
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -80,34 +112,42 @@ class VikuDynamicIslandService : Service() {
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = dp(10)
+                y = dp(12)
             }
 
-            windowManager.addView(view, params)
-            rootView = view
+            try {
+                windowManager.addView(view, params)
+                rootView = view
+            } catch (_: Exception) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
 
-        val mode = intent?.getStringExtra(EXTRA_MODE) ?: "idle"
         val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Viku"
-        val autoHideMs = intent?.getLongExtra(EXTRA_AUTO_HIDE_MS, 4500L) ?: 4500L
+        val autoHideMs = intent?.getLongExtra(EXTRA_AUTO_HIDE_MS, 3500L) ?: 3500L
 
         rootView?.setState(mode, text)
-        handler.removeCallbacks(collapseRunnable)
-        if (mode != "idle" && mode != "listening" && autoHideMs > 0) {
-            handler.postDelayed(collapseRunnable, autoHideMs)
+        handler.removeCallbacks(hideRunnable)
+        if (autoHideMs > 0) {
+            handler.postDelayed(hideRunnable, autoHideMs)
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        handler.removeCallbacks(collapseRunnable)
+    private fun removeOverlay() {
+        handler.removeCallbacks(hideRunnable)
         rootView?.let {
             it.stopAnim()
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
         rootView = null
+    }
+
+    override fun onDestroy() {
+        removeOverlay()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -124,10 +164,9 @@ class VikuDynamicIslandService : Service() {
             color = Color.parseColor("#60A5FA")
         }
         private val rect = RectF()
-        private var mode = "idle"
         private var animPhase = 0f
         private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 2600L
+            duration = 2000L
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
             addUpdateListener {
@@ -142,10 +181,9 @@ class VikuDynamicIslandService : Service() {
             label.textSize = 13f
             label.maxLines = 1
             label.ellipsize = android.text.TextUtils.TruncateAt.END
-            label.maxWidth = dp(230)
+            label.maxWidth = dp(240)
             val lp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL)
             addView(label, lp)
-            setState("idle", "Viku")
             animator.start()
         }
 
@@ -153,15 +191,9 @@ class VikuDynamicIslandService : Service() {
             TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
         fun setState(newMode: String, text: String) {
-            mode = newMode
             label.text = text
-            val isCompact = mode == "idle"
-            val padStart = if (isCompact) dp(14) else dp(34)
-            val padEnd = if (isCompact) dp(14) else dp(18)
-            val padV = if (isCompact) dp(6) else dp(10)
-            setPadding(padStart, padV, padEnd, padV)
-            label.textSize = if (isCompact) 11f else 13f
-            alpha = if (isCompact) 0.92f else 1f
+            setPadding(dp(38), dp(10), dp(18), dp(10))
+            label.textSize = 13f
             requestLayout()
             invalidate()
         }
@@ -175,53 +207,42 @@ class VikuDynamicIslandService : Service() {
             rect.set(inset, inset, width - inset, height - inset)
             val radius = height / 2f
 
-            // Core obsidian pill
             canvas.drawRoundRect(rect, radius, radius, pillPaint)
 
-            // Animated Siri-like rainbow aura border
-            val isActive = mode != "idle"
-            ringPaint.strokeWidth = if (isActive) dp(2).toFloat() else dp(1).toFloat()
-            if (isActive) {
-                val matrix = Matrix()
-                matrix.setRotate(animPhase * 360f, width / 2f, height / 2f)
-                val sweep = SweepGradient(
-                    width / 2f,
-                    height / 2f,
-                    intArrayOf(
-                        Color.parseColor("#60A5FA"),
-                        Color.parseColor("#A78BFA"),
-                        Color.parseColor("#F472B6"),
-                        Color.parseColor("#FB923C"),
-                        Color.parseColor("#60A5FA")
-                    ),
-                    null
-                )
-                sweep.setLocalMatrix(matrix)
-                ringPaint.shader = sweep
-            } else {
-                ringPaint.shader = null
-                ringPaint.color = Color.parseColor("#2A2F3D")
-            }
-            canvas.drawRoundRect(rect, radius, radius, ringPaint)
-
-            // Animated audio waveform bars when listening/thinking/speaking
-            if (isActive) {
-                val startX = dp(14).toFloat()
-                val centerY = height / 2f
-                wavePaint.strokeWidth = dp(2).toFloat()
-                val colors = intArrayOf(
+            ringPaint.strokeWidth = dp(2).toFloat()
+            val matrix = Matrix()
+            matrix.setRotate(animPhase * 360f, width / 2f, height / 2f)
+            val sweep = SweepGradient(
+                width / 2f,
+                height / 2f,
+                intArrayOf(
                     Color.parseColor("#60A5FA"),
                     Color.parseColor("#A78BFA"),
                     Color.parseColor("#F472B6"),
-                    Color.parseColor("#FB923C")
-                )
-                for (i in 0 until 4) {
-                    val x = startX + i * dp(5)
-                    val wave = kotlin.math.abs(kotlin.math.sin((animPhase * 6.283 + i * 1.1)))
-                    val halfH = dp(3) + (wave * dp(7)).toFloat()
-                    wavePaint.color = colors[i]
-                    canvas.drawLine(x, centerY - halfH, x, centerY + halfH, wavePaint)
-                }
+                    Color.parseColor("#FB923C"),
+                    Color.parseColor("#60A5FA")
+                ),
+                null
+            )
+            sweep.setLocalMatrix(matrix)
+            ringPaint.shader = sweep
+            canvas.drawRoundRect(rect, radius, radius, ringPaint)
+
+            val startX = dp(14).toFloat()
+            val centerY = height / 2f
+            wavePaint.strokeWidth = dp(2.2f.toInt()).toFloat()
+            val colors = intArrayOf(
+                Color.parseColor("#60A5FA"),
+                Color.parseColor("#A78BFA"),
+                Color.parseColor("#F472B6"),
+                Color.parseColor("#FB923C")
+            )
+            for (i in 0 until 4) {
+                val x = startX + i * dp(5)
+                val wave = kotlin.math.abs(kotlin.math.sin((animPhase * 6.283 + i * 1.1)))
+                val halfH = dp(3) + (wave * dp(7)).toFloat()
+                wavePaint.color = colors[i]
+                canvas.drawLine(x, centerY - halfH, x, centerY + halfH, wavePaint)
             }
 
             super.onDraw(canvas)

@@ -7,12 +7,18 @@ import android.content.pm.PackageManager
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.provider.AlarmClock
+import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
 
 object VikuActionExecutor {
+
+    private const val PREFS_NAME = "viku_prefs"
+    private const val KEY_CONTACTS = "saved_contacts_json"
 
     private val APP_PACKAGES = mapOf(
         "youtube" to "com.google.android.youtube",
@@ -26,8 +32,88 @@ object VikuActionExecutor {
         "playstore" to "com.android.vending",
         "calculator" to "com.google.android.calculator",
         "clock" to "com.google.android.deskclock",
-        "files" to "com.google.android.apps.nbu.files"
+        "files" to "com.google.android.apps.nbu.files",
+        "telegram" to "org.telegram.messenger",
+        "snapchat" to "com.snapchat.android",
+        "facebook" to "com.facebook.katana",
+        "twitter" to "com.twitter.android",
+        "netflix" to "com.netflix.mediaclient",
+        "amazon" to "in.amazon.mShop.android.shopping",
+        "flipkart" to "com.flipkart.android",
+        "swiggy" to "in.swiggy.android",
+        "zomato" to "com.application.zomato",
+        "paytm" to "net.one97.paytm",
+        "phonepe" to "com.phonepe.app",
+        "gpay" to "com.google.android.apps.nbu.paisa.user"
     )
+
+    fun saveContactsJson(ctx: Context, json: String) {
+        try {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_CONTACTS, json)
+                .apply()
+        } catch (_: Exception) {}
+    }
+
+    fun findContactNumber(ctx: Context, queryName: String): String {
+        val needle = queryName.lowercase().trim()
+        if (needle.length < 2) return ""
+
+        // 1. Check contacts synced from Viku Controls tab
+        try {
+            val raw = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_CONTACTS, "[]") ?: "[]"
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name", "").lowercase().trim()
+                val phone = obj.optString("phone", "").trim()
+                if (phone.isNotEmpty() && (name == needle || name.contains(needle) || needle.contains(name))) {
+                    return phone
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 2. Check real Android phone Contacts (if READ_CONTACTS granted)
+        val hasPerm = ContextCompat.checkSelfPermission(
+            ctx, Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return ""
+
+        return try {
+            val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+            val projection = arrayOf(
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER
+            )
+            var found = ""
+            ctx.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (cursor.moveToNext()) {
+                    val dn = if (nameIdx >= 0) cursor.getString(nameIdx)?.lowercase()?.trim() ?: "" else ""
+                    val num = if (numIdx >= 0) cursor.getString(numIdx)?.trim() ?: "" else ""
+                    if (num.isNotEmpty() && (dn == needle || dn.contains(needle))) {
+                        found = num
+                        if (dn == needle) break
+                    }
+                }
+            }
+            found
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun getBatteryPercent(ctx: Context): Int {
+        return try {
+            val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        } catch (_: Exception) {
+            -1
+        }
+    }
 
     fun openApp(ctx: Context, appId: String, fallbackUrl: String = ""): Boolean {
         val id = appId.lowercase().trim()

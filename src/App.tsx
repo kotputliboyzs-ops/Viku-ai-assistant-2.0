@@ -38,8 +38,9 @@ import {
   WorkspaceTab,
 } from './types/viku';
 import { matchFastCommand } from './utils/fastCommands';
+import { runLocalAssistant } from './utils/localAssistant';
 import { musicEngine } from './utils/musicEngine';
-import { autoLaunchUrl, getNativeBridge } from './utils/nativeBridge';
+import { autoLaunchUrl, getNativeBridge, isAndroidApk } from './utils/nativeBridge';
 
 const STORAGE_KEY = 'viku_state_v3';
 
@@ -182,6 +183,25 @@ export default function App() {
   useEffect(() => {
     musicEngine.setVolume(device.volume);
   }, [device.volume]);
+
+  // Sync saved contacts & live battery level with native Android APK
+  useEffect(() => {
+    const native = getNativeBridge();
+    if (!native) return;
+    try {
+      native.syncContacts?.(JSON.stringify(contacts.map((c) => ({ name: c.name, phone: c.phone }))));
+    } catch {
+      // ignore
+    }
+  }, [contacts]);
+
+  useEffect(() => {
+    const native = getNativeBridge();
+    const pct = native?.getBatteryPercent?.();
+    if (typeof pct === 'number' && pct >= 0 && pct <= 100) {
+      setDevice((d) => ({ ...d, battery: pct }));
+    }
+  }, []);
 
   const handleToggleMusic = useCallback(() => {
     setDevice((d) => {
@@ -464,7 +484,6 @@ export default function App() {
             setDevice((d) => ({ ...d, [key]: enabled }));
             if (native && key === 'torch') {
               native.setTorch(enabled);
-              native.showIsland('speaking', act.summary);
             }
             pushNotification('Setting updated', act.summary);
             break;
@@ -593,7 +612,34 @@ export default function App() {
       };
       setHistory((prev) => [...prev, userEntry]);
 
-      // 1. Instant local execution (<10ms) for standard Siri device commands
+      // 1. Inside bundled offline APK: run full Siri-style local Hinglish brain FIRST
+      //    (includes real Android phonebook lookup + NO forced Google redirect!)
+      if (isAndroidApk() || window.location.hostname === 'appassets.androidplatform.net') {
+        const localRes = runLocalAssistant(cmd, contacts, language);
+        setLastReply(localRes.reply);
+        setHistory((prev) => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            role: 'assistant',
+            text: localRes.reply,
+            timestamp: Date.now(),
+            actions: localRes.actions,
+          },
+        ]);
+        if (localRes.actions.some((a) => a.name !== 'none')) {
+          playChime('done');
+          setPhase('acting');
+          applyActions(localRes.actions);
+        } else {
+          setLastAction(localRes.actions[0] || null);
+        }
+        setLiveTranscript('');
+        speakResponse(localRes.speakText || localRes.reply);
+        return;
+      }
+
+      // 2. Web/PWA: Instant local execution (<10ms) for standard Siri device commands
       const fastResult = matchFastCommand(cmd, contacts, language);
       if (fastResult) {
         setLastReply(fastResult.reply);
@@ -612,31 +658,6 @@ export default function App() {
         applyActions(fastResult.actions);
         setLiveTranscript('');
         speakResponse(fastResult.speakText);
-        return;
-      }
-
-      // 2. Inside bundled offline APK with no backend server, handle Google search directly
-      if (window.location.hostname === 'appassets.androidplatform.net') {
-        const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(cmd)}`;
-        const msg =
-          language === 'English'
-            ? `Searching "${cmd}" on Google.`
-            : `"${cmd}" Google par search kar rahi hoon.`;
-        const action: VikuActionCall = {
-          name: 'search_web',
-          args: { query: cmd, platform: 'google' },
-          launchUrl: searchUrl,
-          launchLabel: 'Open Google',
-          summary: `Search: "${cmd}"`,
-        };
-        setLastReply(msg);
-        setHistory((prev) => [
-          ...prev,
-          { id: `a-${Date.now()}`, role: 'assistant', text: msg, timestamp: Date.now(), actions: [action] },
-        ]);
-        applyActions([action]);
-        setLiveTranscript('');
-        speakResponse(msg);
         return;
       }
 
@@ -982,28 +1003,28 @@ export default function App() {
             {activeTab === 'assistant' && (
               <>
                 <section className="flex flex-col items-center lg:items-start text-center lg:text-left">
-                  <div className="flex flex-col lg:flex-row items-center gap-6 lg:gap-8 w-full">
+                  <div className="flex flex-col lg:flex-row items-center gap-4 lg:gap-8 w-full">
                     <div className="shrink-0">
                       <VikuOrb
                         phase={phase}
                         audioLevel={audioLevel}
-                        size={172}
+                        size={148}
                         onClick={handleOrbTap}
                       />
                     </div>
 
-                    <div className="flex-1 min-w-0 space-y-3">
+                    <div className="flex-1 min-w-0 space-y-2.5">
                       <p className="text-xs font-medium text-sky-300/90 tracking-wide">
                         {phaseLabel}
                       </p>
-                      <h1 className="font-display text-3xl sm:text-4xl font-semibold tracking-tight text-white [text-wrap:balance]">
+                      <h1 className="font-display text-2xl sm:text-4xl font-semibold tracking-tight text-white [text-wrap:balance]">
                         Bolo &ldquo;Hey Viku&rdquo;, kaam ho jayega
                       </h1>
-                      <p className="text-sm text-white/60 leading-relaxed max-w-xl">
-                        Apps kholo, songs bajao, saved contacts par call lagao, timers & torch control karo — instantly.
+                      <p className="text-xs sm:text-sm text-white/60 leading-relaxed max-w-xl">
+                        Apps kholo, songs bajao, calls lagao, alarms, math, jokes — sab bina app se bahar gaye.
                       </p>
 
-                      <div className="flex flex-wrap items-center justify-center lg:justify-start gap-2.5 pt-2">
+                      <div className="flex flex-wrap items-center justify-center lg:justify-start gap-2 pt-1">
                         <button
                           type="button"
                           onClick={() => setWakeWordEnabled((v) => !v)}

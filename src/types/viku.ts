@@ -95,7 +95,8 @@ export interface VikuActionCall {
     | 'play_music'
     | 'take_note'
     | 'search_web'
-    | 'get_device_status';
+    | 'get_device_status'
+    | 'none';
   args: Record<string, unknown>;
   launchUrl?: string;
   launchLabel?: string;

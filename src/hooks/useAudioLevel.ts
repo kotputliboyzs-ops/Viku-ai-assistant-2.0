@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { isAndroidApk } from '../utils/nativeBridge';
 
 export function useAudioLevel(active: boolean) {
   const [level, setLevel] = useState(0);
@@ -10,6 +11,20 @@ export function useAudioLevel(active: boolean) {
     if (!active) {
       setLevel(0);
       return;
+    }
+
+    // Inside Android APK: NEVER grab getUserMedia() — it conflicts with native SpeechRecognizer!
+    // Read live RMS level pushed by native Android SpeechRecognizer instead.
+    if (isAndroidApk()) {
+      const w = window as unknown as { __vikuNativeRms?: number };
+      const id = window.setInterval(() => {
+        const rms = typeof w.__vikuNativeRms === 'number' ? w.__vikuNativeRms : 0;
+        setLevel(Math.max(0, Math.min(1, rms)));
+      }, 60);
+      return () => {
+        window.clearInterval(id);
+        setLevel(0);
+      };
     }
 
     let cancelled = false;
@@ -24,7 +39,9 @@ export function useAudioLevel(active: boolean) {
         }
         streamRef.current = stream;
 
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const ctx = new AudioCtx();
         ctxRef.current = ctx;
 
@@ -47,7 +64,6 @@ export function useAudioLevel(active: boolean) {
         };
         tick();
       } catch {
-        // Silently degrade if mic stream isn't granted
         setLevel(0);
       }
     }
