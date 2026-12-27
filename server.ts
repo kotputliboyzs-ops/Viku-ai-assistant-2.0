@@ -52,6 +52,9 @@ const VALID_ACTIONS = new Set([
   'make_call',
   'play_music',
   'take_note',
+  'add_task',
+  'add_event',
+  'add_expense',
   'search_web',
   'get_device_status',
 ]);
@@ -74,6 +77,7 @@ function buildActionMeta(name: string, args: Record<string, unknown>, contacts: 
   let launchUrl: string | undefined;
   let launchLabel: string | undefined;
   let summary = '';
+  let sensitive = false;
 
   switch (name) {
     case 'open_app': {
@@ -118,15 +122,17 @@ function buildActionMeta(name: string, args: Record<string, unknown>, contacts: 
       break;
     }
     case 'send_message': {
+      sensitive = true;
       const platform = String(args.platform || 'whatsapp');
       const recipient = String(args.recipient || 'Contact');
       const msg = String(args.message || '');
       const matched = findContact(contacts, recipient);
       const digits = (matched?.phone || recipient).replace(/[^\d+]/g, '');
       if (platform === 'whatsapp') {
-        launchUrl = digits.length >= 7
-          ? `https://wa.me/${digits.replace(/\+/g, '')}?text=${encodeURIComponent(msg)}`
-          : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+        launchUrl =
+          digits.length >= 7
+            ? `https://wa.me/${digits.replace(/\+/g, '')}?text=${encodeURIComponent(msg)}`
+            : `https://wa.me/?text=${encodeURIComponent(msg)}`;
         launchLabel = 'Send on WhatsApp';
       } else if (platform === 'sms') {
         launchUrl = `sms:${digits}?body=${encodeURIComponent(msg)}`;
@@ -139,6 +145,7 @@ function buildActionMeta(name: string, args: Record<string, unknown>, contacts: 
       break;
     }
     case 'make_call': {
+      sensitive = true;
       const contact = String(args.contact || 'Contact');
       const matched = findContact(contacts, contact);
       const rawNum = String(args.number || matched?.phone || '');
@@ -171,6 +178,19 @@ function buildActionMeta(name: string, args: Record<string, unknown>, contacts: 
       summary = `Note saved: ${String(args.title || 'Note')}`;
       break;
     }
+    case 'add_task': {
+      summary = `Task added: ${String(args.title || 'Task')}`;
+      break;
+    }
+    case 'add_event': {
+      summary = `Event: ${String(args.title || 'Event')} (${String(args.date || 'Today')})`;
+      break;
+    }
+    case 'add_expense': {
+      const amt = Number(args.amount || 0);
+      summary = `Expense: ₹${amt} · ${String(args.label || 'Item')}`;
+      break;
+    }
     case 'search_web': {
       const q = String(args.query || '');
       const plat = String(args.platform || 'google');
@@ -195,7 +215,7 @@ function buildActionMeta(name: string, args: Record<string, unknown>, contacts: 
       summary = name;
   }
 
-  return { name, args, launchUrl, launchLabel, summary };
+  return { name, args, launchUrl, launchLabel, summary, sensitive };
 }
 
 const RESPONSE_SCHEMA = {
@@ -203,7 +223,7 @@ const RESPONSE_SCHEMA = {
   properties: {
     reply: {
       type: 'string',
-      description: 'Short, warm spoken reply (1 sentence max, no markdown, no bullets). Match user language (Hinglish/Hindi/English).',
+      description: 'Short, warm spoken reply (1-2 sentences max, no markdown). Match user language (Hinglish/Hindi/English).',
     },
     actions: {
       type: 'array',
@@ -226,7 +246,12 @@ const RESPONSE_SCHEMA = {
           value: { type: 'number' },
           seconds: { type: 'number' },
           time: { type: 'string' },
+          date: { type: 'string' },
           label: { type: 'string' },
+          amount: { type: 'number' },
+          category: { type: 'string' },
+          kind: { type: 'string', enum: ['event', 'birthday', 'reminder'] },
+          priority: { type: 'string', enum: ['low', 'medium', 'high'] },
           recipient: { type: 'string' },
           message: { type: 'string' },
           platform: { type: 'string' },
@@ -244,7 +269,7 @@ const RESPONSE_SCHEMA = {
 };
 
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true, hasKey: Boolean(process.env.GEMINI_API_KEY) });
@@ -264,12 +289,16 @@ app.post('/api/viku', async (req: Request, res: Response) => {
       history = [],
       deviceState = {},
       contacts = [],
+      memory = [],
+      personality = 'Friendly',
       language = 'Hinglish',
     } = req.body as {
       command?: string;
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
       deviceState?: Record<string, unknown>;
       contacts?: ContactRef[];
+      memory?: Array<{ key: string; value: string }>;
+      personality?: string;
       language?: string;
     };
 
@@ -288,30 +317,47 @@ app.post('/api/viku', async (req: Request, res: Response) => {
         ? safeContacts.map((c) => `${c.name}: ${c.phone}`).join(', ')
         : 'None saved yet';
 
-    const systemInstruction = `You are Viku, a warm, natural, human-sounding voice assistant like Apple Siri on an Android phone.
-Language preference: ${language} (natural Roman Hinglish if Hinglish — speak warmly like a real human friend: "Haan, YouTube khol rahi hoon.", "Ho gaya!", "Bilkul, suno.").
-Respond in 1 short, natural, conversational sentence without markdown or robotic stiffness.
-Available appIds for open_app: ${Object.keys(APP_LINKS).join(', ')}.
-Saved contacts: ${contactListText}.
-Phone state: ${JSON.stringify(deviceState)}.
-Rules:
-- Map user intent to exact actions[].
-- If user says "song chala", "gana bajao", "play music", or names a song -> play_music with action="play" and query=song/artist (or "Chill Hindi Vibes" if none named).
-- If user says "<name> ko call kr" / "call <name>" -> make_call with contact=<name> and number from Saved contacts if matched.
-- If user asks to open any app -> open_app with matching appId and appName.
-- If user asks to toggle wifi/bluetooth/torch/dnd/airplane/ringer/hotspot/location/saver -> toggle_setting.
-- If user asks to change volume/brightness -> adjust_level (0-100).
-- If user sets timer -> set_timer (seconds + label). If alarm -> set_alarm (HH:MM 24h + label).
-- If messaging -> send_message (platform whatsapp/sms/email).
-- If general question (weather concept, joke, calculation, advice) -> actions: [], answer concisely in reply.`;
+    const memoryText =
+      Array.isArray(memory) && memory.length > 0
+        ? memory.slice(0, 20).map((m) => `${m.key}: ${m.value}`).join('; ')
+        : 'None';
 
-    const contextSnippet = Array.isArray(history) && history.length > 0
-      ? history.slice(-4).map((h) => `${h.role === 'user' ? 'U' : 'V'}: ${h.text}`).join('\n')
-      : '';
+    const personalityGuide: Record<string, string> = {
+      Friendly: 'Warm, caring, natural human friend tone like Apple Siri.',
+      Professional: 'Polite, articulate, calm executive assistant tone.',
+      Playful: 'Witty, upbeat, lighthearted and cheerful tone.',
+      Concise: 'Crisp, ultra-short, straight-to-the-point tone.',
+    };
+
+    const systemInstruction = `You are Viku, an advanced Apple Siri-inspired personal AI assistant.
+Personality: ${personality} — ${personalityGuide[personality] || personalityGuide.Friendly}
+Language: ${language} (natural Roman Hinglish if Hinglish).
+Reply in 1-2 short natural spoken sentences with NO markdown or bullet lists.
+Available appIds: ${Object.keys(APP_LINKS).join(', ')}.
+Saved contacts: ${contactListText}.
+User-approved memory/preferences: ${memoryText}.
+Phone state: ${JSON.stringify(deviceState)}.
+Today: ${new Date().toISOString().slice(0, 10)}.
+Action rules:
+- Open app -> open_app.
+- Toggle setting (wifi/bluetooth/torch/dnd/airplane/ringer/hotspot/location/saver) -> toggle_setting.
+- Adjust volume/brightness (0-100) -> adjust_level.
+- Set timer -> set_timer (seconds + label). Alarm -> set_alarm (HH:MM 24h + label).
+- Send WhatsApp/SMS/email -> send_message. Call -> make_call.
+- Music -> play_music.
+- Save note -> take_note. Add to-do task -> add_task (title, priority low/medium/high, optional date).
+- Calendar event / birthday / reminder -> add_event (title, date YYYY-MM-DD, time HH:MM, kind event|birthday|reminder).
+- Track expense -> add_expense (label, amount number, category Food|Travel|Bills|Shopping|Health|Other).
+- Web/YouTube/Maps search -> search_web.
+- General knowledge, math, explanation, translation, advice -> actions: [], give a clear accurate answer in reply.`;
+
+    const contextSnippet =
+      Array.isArray(history) && history.length > 0
+        ? history.slice(-6).map((h) => `${h.role === 'user' ? 'U' : 'V'}: ${h.text}`).join('\n')
+        : '';
 
     const prompt = contextSnippet ? `${contextSnippet}\nU: ${trimmed}` : trimmed;
 
-    // Single fast pass using gemini-3.5-flash-lite (zero thinking delay!)
     const interaction = await ai.interactions.create({
       model: 'gemini-3.5-flash-lite',
       input: prompt,
@@ -347,7 +393,6 @@ Rules:
       (language === 'English' ? 'Done!' : 'Ho gaya!');
 
     const speakText = reply.replace(/[*_`#]+/g, '').trim();
-
     res.json({ reply: speakText, speakText, actions });
   } catch (err: unknown) {
     const errorObj = err as { status?: number; message?: string };
@@ -355,6 +400,238 @@ Rules:
     const message = errorObj?.message || 'Failed to process Viku command.';
     console.error('[Viku API Error]', message);
     res.status(status).json({ error: message });
+  }
+});
+
+// Real AI Studio writing / translation / summarization / explanation endpoint
+app.post('/api/smart-write', async (req: Request, res: Response) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({ error: 'GEMINI_API_KEY is not configured. Please check Settings > Secrets.' });
+      return;
+    }
+
+    const {
+      task = 'ask',
+      text = '',
+      targetLanguage = 'Hindi',
+      tone = 'Professional',
+      language = 'Hinglish',
+    } = req.body as {
+      task?: string;
+      text?: string;
+      targetLanguage?: string;
+      tone?: string;
+      language?: string;
+    };
+
+    const inputText = typeof text === 'string' ? text.trim().slice(0, 12000) : '';
+    if (!inputText) {
+      res.status(400).json({ error: 'Please enter some text or a prompt.' });
+      return;
+    }
+
+    const instructions: Record<string, string> = {
+      translate: `Translate the user's text accurately and naturally into ${targetLanguage}. Output ONLY the translated text without preamble.`,
+      summarize: `Summarize the user's text clearly in 3-5 concise bullet points in ${language}.`,
+      explain: `Explain this topic clearly and simply in ${language} so anyone can understand it easily, using short sections and one relatable example.`,
+      email: `Draft a crisp, ready-to-send ${tone.toLowerCase()} email based on the user's request. Include a Subject line and polite closing.`,
+      message: `Write a clean, natural ${tone.toLowerCase()} WhatsApp/SMS message or short application based on the user's prompt.`,
+      ask: `You are Viku, a highly intelligent personal AI assistant. Answer accurately, clearly, and helpfully in ${language}.`,
+    };
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: inputText,
+      system_instruction: instructions[task] || instructions.ask,
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+
+    const result = (interaction.output_text ?? '').trim();
+    if (!result) {
+      res.status(502).json({ error: 'No response generated. Please try again.' });
+      return;
+    }
+
+    res.json({ result });
+  } catch (err: unknown) {
+    const errorObj = err as { status?: number; message?: string };
+    const status = typeof errorObj?.status === 'number' && errorObj.status >= 400 ? errorObj.status : 500;
+    console.error('[SmartWrite Error]', errorObj?.message);
+    res.status(status).json({ error: errorObj?.message || 'AI request failed.' });
+  }
+});
+
+// Real multimodal Image & Document Understanding endpoint
+app.post('/api/analyze', async (req: Request, res: Response) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
+      return;
+    }
+
+    const {
+      prompt = 'Describe and extract key insights from this content clearly.',
+      imageBase64,
+      mimeType = 'image/jpeg',
+      documentText = '',
+      language = 'Hinglish',
+    } = req.body as {
+      prompt?: string;
+      imageBase64?: string;
+      mimeType?: string;
+      documentText?: string;
+      language?: string;
+    };
+
+    const contentBlocks: Array<
+      | { type: 'image'; mime_type: string; data: string }
+      | { type: 'text'; text: string }
+    > = [];
+
+    if (typeof imageBase64 === 'string' && imageBase64.length > 20) {
+      const cleanB64 = imageBase64.replace(/^data:[^;]+;base64,/, '');
+      contentBlocks.push({
+        type: 'image',
+        mime_type: mimeType || 'image/jpeg',
+        data: cleanB64,
+      });
+    }
+
+    const docSnippet = typeof documentText === 'string' ? documentText.trim().slice(0, 15000) : '';
+    const fullPrompt = docSnippet
+      ? `${prompt}\n\nDocument text:\n${docSnippet}`
+      : prompt;
+
+    if (!contentBlocks.length && !docSnippet) {
+      res.status(400).json({ error: 'Upload an image or paste document text to analyze.' });
+      return;
+    }
+
+    contentBlocks.push({ type: 'text', text: fullPrompt });
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: contentBlocks,
+      system_instruction: `You are Viku's visual & document AI assistant. Respond clearly in ${language} with crisp takeaways, extracted text/numbers if relevant, and helpful next steps.`,
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+
+    const result = (interaction.output_text ?? '').trim();
+    if (!result) {
+      res.status(502).json({ error: 'Could not analyze the provided file.' });
+      return;
+    }
+
+    res.json({ result });
+  } catch (err: unknown) {
+    const errorObj = err as { status?: number; message?: string };
+    const status = typeof errorObj?.status === 'number' && errorObj.status >= 400 ? errorObj.status : 500;
+    console.error('[Analyze Error]', errorObj?.message);
+    res.status(status).json({ error: errorObj?.message || 'Image/document analysis failed.' });
+  }
+});
+
+// Real Live Weather via Open-Meteo (free, no API key)
+const WMO_LABELS: Record<number, string> = {
+  0: 'Clear sky',
+  1: 'Mainly clear',
+  2: 'Partly cloudy',
+  3: 'Overcast',
+  45: 'Foggy',
+  48: 'Icy fog',
+  51: 'Light drizzle',
+  53: 'Drizzle',
+  55: 'Heavy drizzle',
+  61: 'Light rain',
+  63: 'Rain',
+  65: 'Heavy rain',
+  71: 'Light snow',
+  73: 'Snow',
+  80: 'Rain showers',
+  81: 'Heavy showers',
+  95: 'Thunderstorm',
+};
+
+app.get('/api/weather', async (req: Request, res: Response) => {
+  try {
+    const city = typeof req.query.city === 'string' ? req.query.city.trim() : '';
+    const latParam = req.query.lat ? Number(req.query.lat) : NaN;
+    const lonParam = req.query.lon ? Number(req.query.lon) : NaN;
+
+    let lat = latParam;
+    let lon = lonParam;
+    let placeName = city || 'Current Location';
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      const q = city || 'Jaipur';
+      const geoResp = await fetch(
+        `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=1&language=en&format=json`
+      );
+      if (!geoResp.ok) throw new Error('Geocoding failed');
+      const geoData = (await geoResp.json()) as {
+        results?: Array<{ name: string; country?: string; latitude: number; longitude: number; admin1?: string }>;
+      };
+      const first = geoData.results?.[0];
+      if (!first) {
+        res.status(404).json({ error: `City "${q}" not found.` });
+        return;
+      }
+      lat = first.latitude;
+      lon = first.longitude;
+      placeName = [first.name, first.admin1, first.country].filter(Boolean).join(', ');
+    }
+
+    const wxResp = await fetch(
+      `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min&timezone=auto`
+    );
+    if (!wxResp.ok) throw new Error('Weather API failed');
+    const wx = (await wxResp.json()) as {
+      current?: {
+        temperature_2m: number;
+        relative_humidity_2m: number;
+        apparent_temperature: number;
+        weather_code: number;
+        wind_speed_10m: number;
+      };
+      daily?: {
+        temperature_2m_max?: number[];
+        temperature_2m_min?: number[];
+      };
+    };
+
+    const cur = wx.current;
+    if (!cur) throw new Error('No current weather data');
+
+    res.json({
+      location: placeName,
+      tempC: Math.round(cur.temperature_2m),
+      feelsLikeC: Math.round(cur.apparent_temperature),
+      humidity: cur.relative_humidity_2m,
+      windKmh: Math.round(cur.wind_speed_10m),
+      condition: WMO_LABELS[cur.weather_code] || 'Partly cloudy',
+      highC: wx.daily?.temperature_2m_max?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_max[0]) : undefined,
+      lowC: wx.daily?.temperature_2m_min?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_min[0]) : undefined,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Unable to fetch weather.';
+    res.status(502).json({ error: msg });
+  }
+});
+
+// Real Live Currency Exchange Rates via Frankfurter API (free, no API key)
+app.get('/api/rates', async (req: Request, res: Response) => {
+  try {
+    const base = typeof req.query.base === 'string' ? req.query.base.toUpperCase().slice(0, 3) : 'USD';
+    const resp = await fetch(`https://api.frankfurter.app/latest?from=${encodeURIComponent(base)}`);
+    if (!resp.ok) throw new Error('Exchange rate service unavailable.');
+    const data = (await resp.json()) as { base: string; date: string; rates: Record<string, number> };
+    res.json({ base: data.base, date: data.date, rates: { [data.base]: 1, ...data.rates } });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Failed to load live exchange rates.';
+    res.status(502).json({ error: msg });
   }
 });
 

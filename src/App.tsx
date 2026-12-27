@@ -1,19 +1,29 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
+  CalendarCheck,
   ExternalLink,
   History,
+  MessageSquare,
   Mic,
   MicOff,
+  Moon,
   Send,
+  ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
+  Square,
+  Sun,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { AIStudioPanel } from './components/AIStudioPanel';
+import { AssistantExtrasPanel } from './components/AssistantExtrasPanel';
 import { ControlsPanel } from './components/ControlsPanel';
 import { DynamicIsland } from './components/DynamicIsland';
 import { HistoryPanel } from './components/HistoryPanel';
 import { PhoneStage } from './components/PhoneStage';
+import { PlannerPanel } from './components/PlannerPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { VikuOrb } from './components/VikuOrb';
 import { APP_MAP, INITIAL_DEVICE_STATE, QUICK_COMMANDS } from './data/apps';
@@ -22,10 +32,21 @@ import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useVikuSpeech } from './hooks/useVikuSpeech';
 import {
   AppId,
+  AssistantPersonality,
+  CalendarEvent,
   ConversationEntry,
+  ConversationMode,
+  CustomRoutine,
   DeviceState,
+  ExpenseItem,
   IslandMode,
+  MemoryItem,
+  PrivacyPrefs,
+  PrivateNoteItem,
   SettingKey,
+  SmartDevice,
+  TaskItem,
+  ThemeMode,
   VikuActionCall,
   VikuAlarm,
   VikuApiResponse,
@@ -42,7 +63,32 @@ import { runLocalAssistant } from './utils/localAssistant';
 import { musicEngine } from './utils/musicEngine';
 import { autoLaunchUrl, getNativeBridge, isAndroidApk } from './utils/nativeBridge';
 
-const STORAGE_KEY = 'viku_state_v3';
+const STORAGE_KEY = 'viku_state_v4';
+
+const DEFAULT_SMART_DEVICES: SmartDevice[] = [
+  { id: 'sd-1', name: 'Living Room Light', room: 'Living Room', type: 'light', on: true },
+  { id: 'sd-2', name: 'Bedroom AC', room: 'Bedroom', type: 'ac', on: false, value: 24 },
+  { id: 'sd-3', name: 'Ceiling Fan', room: 'Living Room', type: 'fan', on: true },
+  { id: 'sd-4', name: 'Desk Plug', room: 'Office', type: 'plug', on: false },
+  { id: 'sd-5', name: 'Main Door Lock', room: 'Entry', type: 'lock', on: true },
+];
+
+const DEFAULT_ROUTINES: CustomRoutine[] = [
+  {
+    id: 'rt-morning',
+    name: 'Morning Briefing',
+    triggerPhrase: 'good morning routine',
+    steps: ['Wi-Fi on karo', 'Torch off karo', 'Brightness 80%'],
+    enabled: true,
+  },
+  {
+    id: 'rt-night',
+    name: 'Night Mode',
+    triggerPhrase: 'good night routine',
+    steps: ['DND on karo', 'Brightness 20%', 'Subah 7 baje ka alarm laga do'],
+    enabled: true,
+  },
+];
 
 const VOICE_OPTIONS: Array<{ id: VikuVoiceId; label: string; sample: string }> = [
   { id: 'Zephyr', label: 'Siri Soft', sample: 'Haan, bolo! Main sun rahi hoon, kya kaam hai?' },
@@ -57,6 +103,16 @@ interface SavedState {
   history: ConversationEntry[];
   alarms: VikuAlarm[];
   notes: VikuNote[];
+  privateNotes: PrivateNoteItem[];
+  tasks: TaskItem[];
+  events: CalendarEvent[];
+  expenses: ExpenseItem[];
+  smartDevices: SmartDevice[];
+  routines: CustomRoutine[];
+  memory: MemoryItem[];
+  personality: AssistantPersonality;
+  theme: ThemeMode;
+  privacy: PrivacyPrefs;
   language: 'Hinglish' | 'Hindi' | 'English';
   voiceReply: boolean;
   neuralVoice: boolean;
@@ -123,6 +179,12 @@ export default function App() {
   const isOnline = useOnlineStatus();
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('assistant');
+  const [convoMode, setConvoMode] = useState<ConversationMode>('voice');
+  const [theme, setTheme] = useState<ThemeMode>(initial.theme || 'dark');
+  const [personality, setPersonality] = useState<AssistantPersonality>(initial.personality || 'Friendly');
+  const [privacy, setPrivacy] = useState<PrivacyPrefs>(
+    initial.privacy || { confirmSensitiveActions: true, saveHistory: true, allowMemory: true }
+  );
   const [phase, setPhase] = useState<VikuPhase>('idle');
   const [language, setLanguage] = useState<'Hinglish' | 'Hindi' | 'English'>(
     initial.language || 'Hinglish'
@@ -144,6 +206,14 @@ export default function App() {
   const [timers, setTimers] = useState<VikuTimer[]>([]);
   const [alarms, setAlarms] = useState<VikuAlarm[]>(initial.alarms || []);
   const [notes, setNotes] = useState<VikuNote[]>(initial.notes || []);
+  const [privateNotes, setPrivateNotes] = useState<PrivateNoteItem[]>(initial.privateNotes || []);
+  const [tasks, setTasks] = useState<TaskItem[]>(initial.tasks || []);
+  const [events, setEvents] = useState<CalendarEvent[]>(initial.events || []);
+  const [expenses, setExpenses] = useState<ExpenseItem[]>(initial.expenses || []);
+  const [smartDevices, setSmartDevices] = useState<SmartDevice[]>(initial.smartDevices || DEFAULT_SMART_DEVICES);
+  const [routines, setRoutines] = useState<CustomRoutine[]>(initial.routines || DEFAULT_ROUTINES);
+  const [memory, setMemory] = useState<MemoryItem[]>(initial.memory || []);
+  const [pendingConfirm, setPendingConfirm] = useState<VikuActionCall | null>(null);
   const [notifications, setNotifications] = useState<VikuNotificationItem[]>([]);
 
   const [inputText, setInputText] = useState('');
@@ -159,6 +229,20 @@ export default function App() {
   const actionTimerRef = useRef<number | null>(null);
   const notifTimerRef = useRef<number | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const sendCommandRef = useRef<(rawText: string, source?: 'voice' | 'text' | 'quick', skipRoutine?: boolean) => void>(() => {});
+
+  // Sync Dark / Light theme class on <html>
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+  }, [theme]);
+
+  // Auto-scroll chat thread to newest message
+  useEffect(() => {
+    if (activeTab === 'assistant' && convoMode === 'chat') {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [activeTab, convoMode, history.length]);
 
   // Persist user data locally
   useEffect(() => {
@@ -166,9 +250,19 @@ export default function App() {
       const payload: SavedState = {
         device,
         contacts,
-        history: history.slice(-60),
+        history: privacy.saveHistory ? history.slice(-80) : [],
         alarms,
         notes,
+        privateNotes,
+        tasks,
+        events,
+        expenses,
+        smartDevices,
+        routines,
+        memory,
+        personality,
+        theme,
+        privacy,
         language,
         voiceReply,
         neuralVoice,
@@ -179,7 +273,28 @@ export default function App() {
     } catch {
       // ignore quota error
     }
-  }, [device, contacts, history, alarms, notes, language, voiceReply, neuralVoice, voiceId, wakeWordEnabled]);
+  }, [
+    device,
+    contacts,
+    history,
+    alarms,
+    notes,
+    privateNotes,
+    tasks,
+    events,
+    expenses,
+    smartDevices,
+    routines,
+    memory,
+    personality,
+    theme,
+    privacy,
+    language,
+    voiceReply,
+    neuralVoice,
+    voiceId,
+    wakeWordEnabled,
+  ]);
 
   // Keep music engine volume synced
   useEffect(() => {
@@ -543,11 +658,19 @@ export default function App() {
             break;
           }
           case 'send_message': {
+            if (privacy.confirmSensitiveActions && !act.args.__confirmed) {
+              setPendingConfirm(act);
+              break;
+            }
             autoLaunchUrl(act.launchUrl);
             pushNotification('Message ready', act.summary, { launchUrl: act.launchUrl });
             break;
           }
           case 'make_call': {
+            if (privacy.confirmSensitiveActions && !act.args.__confirmed && act.launchUrl) {
+              setPendingConfirm(act);
+              break;
+            }
             const num = String(act.args.number || '');
             if (native && num) {
               native.makeCall(num);
@@ -588,6 +711,59 @@ export default function App() {
             pushNotification('Note saved', title);
             break;
           }
+          case 'add_task': {
+            const title = String(act.args.title || 'New Task');
+            const p = String(act.args.priority || 'medium') as 'low' | 'medium' | 'high';
+            setTasks((prev) => [
+              {
+                id: `tk-${Date.now()}`,
+                title,
+                priority: ['low', 'medium', 'high'].includes(p) ? p : 'medium',
+                due: typeof act.args.date === 'string' ? act.args.date : undefined,
+                done: false,
+                createdAt: Date.now(),
+              },
+              ...prev,
+            ]);
+            pushNotification('Task added', title);
+            break;
+          }
+          case 'add_event': {
+            const title = String(act.args.title || 'Event');
+            const date = String(act.args.date || new Date().toISOString().slice(0, 10));
+            const time = String(act.args.time || '10:00');
+            const k = String(act.args.kind || 'event') as CalendarEvent['kind'];
+            setEvents((prev) => [
+              {
+                id: `ev-${Date.now()}`,
+                title,
+                date,
+                time,
+                kind: ['event', 'birthday', 'reminder'].includes(k) ? k : 'event',
+              },
+              ...prev,
+            ]);
+            pushNotification('Event added', `${title} · ${date}`);
+            break;
+          }
+          case 'add_expense': {
+            const label = String(act.args.label || 'Expense');
+            const amount = Math.max(1, Number(act.args.amount || 0));
+            const cat = String(act.args.category || 'Other') as ExpenseItem['category'];
+            setExpenses((prev) => [
+              {
+                id: `ex-${Date.now()}`,
+                label,
+                amount,
+                currency: '₹',
+                category: ['Food', 'Travel', 'Bills', 'Shopping', 'Health', 'Other'].includes(cat) ? cat : 'Other',
+                date: new Date().toISOString().slice(0, 10),
+              },
+              ...prev,
+            ]);
+            pushNotification('Expense logged', `₹${amount} · ${label}`);
+            break;
+          }
           case 'search_web': {
             if (native && act.launchUrl) {
               native.openUrl(act.launchUrl);
@@ -600,11 +776,15 @@ export default function App() {
         }
       }
     },
-    [device.volume, pushNotification]
+    [device.volume, privacy.confirmSensitiveActions, pushNotification]
   );
 
   const sendCommand = useCallback(
-    async (rawText: string, source: 'voice' | 'text' | 'quick' = 'voice') => {
+    async (
+      rawText: string,
+      source: 'voice' | 'text' | 'quick' = 'voice',
+      skipRoutine = false
+    ) => {
       const cmd = rawText.trim();
       if (!cmd) return;
 
@@ -620,6 +800,41 @@ export default function App() {
         source,
       };
       setHistory((prev) => [...prev, userEntry]);
+
+      // 0. Check custom multi-step voice routines
+      if (!skipRoutine) {
+        const lower = cmd.toLowerCase();
+        const matchedRoutine = routines.find(
+          (r) =>
+            r.enabled &&
+            r.triggerPhrase.trim().length > 0 &&
+            lower.includes(r.triggerPhrase.trim().toLowerCase())
+        );
+        if (matchedRoutine && matchedRoutine.steps.length > 0) {
+          const msg = `Running "${matchedRoutine.name}" (${matchedRoutine.steps.length} steps).`;
+          setLastReply(msg);
+          setHistory((prev) => [
+            ...prev,
+            {
+              id: `a-${Date.now()}`,
+              role: 'assistant',
+              text: msg,
+              timestamp: Date.now(),
+            },
+          ]);
+          playChime('done');
+          setPhase('acting');
+          setLiveTranscript('');
+          speakResponse(msg);
+          matchedRoutine.steps.forEach((step, idx) => {
+            window.setTimeout(
+              () => sendCommandRef.current(step, 'quick', true),
+              (idx + 1) * 750
+            );
+          });
+          return;
+        }
+      }
 
       // 1. Inside bundled offline APK: run full Siri-style local Hinglish brain FIRST
       //    (includes real Android phonebook lookup + NO forced Google redirect!)
@@ -685,6 +900,8 @@ export default function App() {
               activeAlarms: alarms.filter((a) => a.enabled).length,
             },
             contacts: contacts.map((c) => ({ name: c.name, phone: c.phone })),
+            memory: privacy.allowMemory ? memory.map((m) => ({ key: m.key, value: m.value })) : [],
+            personality,
             language,
           }),
         });
@@ -731,8 +948,24 @@ export default function App() {
         window.setTimeout(() => setPhase('idle'), 2400);
       }
     },
-    [alarms, applyActions, contacts, device, history, language, speakResponse, stopSpeaking, timers.length]
+    [
+      alarms,
+      applyActions,
+      contacts,
+      device,
+      history,
+      language,
+      memory,
+      personality,
+      privacy.allowMemory,
+      routines,
+      speakResponse,
+      stopSpeaking,
+      timers.length,
+    ]
   );
+
+  sendCommandRef.current = sendCommand;
 
   const handleWakeDetected = useCallback(() => {
     playChime('wake');
@@ -855,12 +1088,21 @@ export default function App() {
 
   const navItems: Array<{ id: WorkspaceTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'assistant', label: 'Assistant', icon: Mic },
+    { id: 'planner', label: 'Planner', icon: CalendarCheck },
+    { id: 'studio', label: 'AI Studio', icon: Sparkles },
     { id: 'controls', label: 'Controls', icon: SlidersHorizontal },
     { id: 'history', label: 'History', icon: History },
   ];
 
+  const handleRunRoutine = (rt: CustomRoutine) => {
+    setActiveTab('assistant');
+    rt.steps.forEach((step, idx) => {
+      window.setTimeout(() => sendCommandRef.current(step, 'quick', true), idx * 750);
+    });
+  };
+
   return (
-    <div className="min-h-screen bg-[#06070B] text-[#F5F7FA] relative overflow-x-hidden">
+    <div className="min-h-screen bg-[var(--viku-bg)] text-[var(--viku-fg)] relative overflow-x-hidden transition-colors duration-200">
       {/* Siri-style animated rainbow screen-edge glow */}
       <div
         className={`lg:hidden pointer-events-none fixed inset-0 z-40 transition-opacity duration-300 ${
@@ -869,20 +1111,20 @@ export default function App() {
       />
 
       {/* Top Navigation Bar */}
-      <header className="sticky top-0 z-30 h-16 bg-[#06070B]/88 backdrop-blur-xl border-b border-white/[0.06]">
-        <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
+      <header className="sticky top-0 z-30 h-16 bg-[var(--viku-bg)]/88 backdrop-blur-xl border-b border-[var(--viku-border)]">
+        <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
           <a
             href="#top"
             onClick={(e) => {
               e.preventDefault();
               setActiveTab('assistant');
             }}
-            className="font-display text-xl font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
+            className="font-display text-xl font-semibold tracking-tight whitespace-nowrap shrink-0"
           >
             Viku
           </a>
 
-          <nav className="hidden md:flex items-center gap-8 text-sm font-medium">
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             {navItems.map((item) => (
               <button
                 key={item.id}
@@ -890,8 +1132,8 @@ export default function App() {
                 onClick={() => setActiveTab(item.id)}
                 className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   activeTab === item.id
-                    ? 'text-white'
-                    : 'text-white/55 hover:text-white'
+                    ? 'opacity-100 font-semibold'
+                    : 'opacity-55 hover:opacity-100'
                 }`}
               >
                 {item.label}
@@ -899,16 +1141,38 @@ export default function App() {
             ))}
           </nav>
 
-          <div className="flex items-center shrink-0">
-            <PWAInstallButton />
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={handleOrbTap}
-              className="ml-2 inline-flex items-center gap-2 rounded-full bg-white/10 border border-white/15 px-4 py-2 text-xs font-medium text-white hover:bg-white/20 transition whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              aria-label="Toggle dark or light theme"
+              className="viku-soft h-9 w-9 rounded-full inline-flex items-center justify-center hover:opacity-80 transition cursor-pointer"
             >
-              <Mic className="h-3.5 w-3.5" />
-              <span>{phase === 'listening' ? 'Stop' : 'Speak'}</span>
+              {theme === 'dark' ? <Sun className="h-4 w-4 text-amber-300" /> : <Moon className="h-4 w-4 text-indigo-600" />}
             </button>
+            <PWAInstallButton />
+            {phase === 'speaking' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  stopSpeaking();
+                  setPhase('idle');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full bg-rose-500 text-white px-3.5 py-2 text-xs font-medium hover:bg-rose-400 transition whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                <span>Stop</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleOrbTap}
+                className="viku-soft inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-medium hover:opacity-85 transition whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                <span>{phase === 'listening' ? 'Stop' : 'Speak'}</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -948,7 +1212,7 @@ export default function App() {
       {/* Main Content */}
       <main id="top" className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 pt-4 lg:pt-10 pb-28 lg:pb-14">
         {!isOnline && (
-          <div className="mb-6 rounded-2xl bg-amber-500/15 border border-amber-400/35 px-4 py-2.5 text-xs text-amber-200">
+          <div className="mb-6 rounded-2xl bg-amber-500/15 border border-amber-400/35 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-200">
             Offline mode — quick local controls still work.
           </div>
         )}
@@ -1007,72 +1271,208 @@ export default function App() {
           {/* Right Column / Mobile Primary Canvas */}
           <div className="lg:col-span-7 space-y-8">
             {activeTab === 'assistant' && (
-              <>
-                <section className="flex flex-col items-center lg:items-start text-center lg:text-left">
-                  <div className="flex flex-col lg:flex-row items-center gap-4 lg:gap-8 w-full">
-                    <div className="shrink-0">
-                      <VikuOrb
-                        phase={phase}
-                        audioLevel={audioLevel}
-                        size={148}
-                        onClick={handleOrbTap}
-                      />
-                    </div>
+              <div className="space-y-6">
+                {/* Mode switcher: Voice Orb vs Chat Thread */}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="inline-flex items-center gap-1 p-1 rounded-full viku-soft">
+                    <button
+                      type="button"
+                      onClick={() => setConvoMode('voice')}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium transition cursor-pointer ${
+                        convoMode === 'voice'
+                          ? 'bg-[var(--viku-fg)] text-[var(--viku-bg)] shadow-sm'
+                          : 'text-[var(--viku-muted)] hover:text-[var(--viku-fg)]'
+                      }`}
+                    >
+                      <Mic className="h-3.5 w-3.5" />
+                      <span>Voice</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConvoMode('chat')}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium transition cursor-pointer ${
+                        convoMode === 'chat'
+                          ? 'bg-[var(--viku-fg)] text-[var(--viku-bg)] shadow-sm'
+                          : 'text-[var(--viku-muted)] hover:text-[var(--viku-fg)]'
+                      }`}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                      <span>Chat</span>
+                    </button>
+                  </div>
 
-                    <div className="flex-1 min-w-0 space-y-2.5">
-                      <p className="text-xs font-medium text-sky-300/90 tracking-wide">
-                        {phaseLabel}
-                      </p>
-                      <h1 className="font-display text-2xl sm:text-4xl font-semibold tracking-tight text-white [text-wrap:balance]">
-                        Bolo &ldquo;Hey Viku&rdquo;, kaam ho jayega
-                      </h1>
-                      <p className="text-xs sm:text-sm text-white/60 leading-relaxed max-w-xl">
-                        Apps kholo, songs bajao, calls lagao, alarms, math, jokes — sab bina app se bahar gaye.
-                      </p>
+                  <span className="text-[11px] text-[var(--viku-muted)]">
+                    {personality} mode · {language}
+                  </span>
+                </div>
 
-                      <div className="flex flex-wrap items-center justify-center lg:justify-start gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => setWakeWordEnabled((v) => !v)}
-                          className={`inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium transition cursor-pointer min-h-[40px] ${
-                            wakeWordEnabled
-                              ? 'bg-sky-500/20 border border-sky-400/50 text-sky-200'
-                              : 'bg-white/[0.06] border border-white/[0.1] text-white/80 hover:bg-white/[0.12]'
-                          }`}
-                        >
-                          {wakeWordEnabled ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />}
-                          <span>{wakeWordEnabled ? 'Hey Viku: On' : 'Enable Hey Viku'}</span>
-                        </button>
+                {convoMode === 'voice' ? (
+                  <section className="flex flex-col items-center lg:items-start text-center lg:text-left">
+                    <div className="flex flex-col lg:flex-row items-center gap-4 lg:gap-8 w-full">
+                      <div className="shrink-0 flex flex-col items-center gap-2.5">
+                        <VikuOrb
+                          phase={phase}
+                          audioLevel={audioLevel}
+                          size={148}
+                          onClick={handleOrbTap}
+                        />
+                        {phase === 'speaking' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              stopSpeaking();
+                              setPhase('idle');
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-rose-500 text-white px-3.5 py-1.5 text-[11px] font-medium hover:bg-rose-400 transition cursor-pointer shadow-sm"
+                          >
+                            <Square className="h-3 w-3 fill-current" />
+                            <span>Stop Speaking</span>
+                          </button>
+                        )}
+                      </div>
 
-                        <button
-                          type="button"
-                          onClick={handleEnableNotifications}
-                          className={`inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium transition cursor-pointer min-h-[40px] ${
-                            notifEnabled
-                              ? 'bg-emerald-500/15 border border-emerald-400/40 text-emerald-200'
-                              : 'bg-white/[0.06] border border-white/[0.1] text-white/80 hover:bg-white/[0.12]'
-                          }`}
-                        >
-                          <Bell className="h-3.5 w-3.5" />
-                          <span>{notifEnabled ? 'Notifications On' : 'Notifications'}</span>
-                        </button>
+                      <div className="flex-1 min-w-0 space-y-2.5">
+                        <p className="text-xs font-medium text-sky-500 dark:text-sky-300/90 tracking-wide">
+                          {phaseLabel}
+                        </p>
+                        <h1 className="font-display text-2xl sm:text-4xl font-semibold tracking-tight text-[var(--viku-fg)] [text-wrap:balance]">
+                          Bolo &ldquo;Hey Viku&rdquo;, kaam ho jayega
+                        </h1>
+                        <p className="text-xs sm:text-sm text-[var(--viku-muted)] leading-relaxed max-w-xl">
+                          Apps kholo, songs bajao, calls lagao, tasks, expenses, weather, AI writer — sab ek jagah.
+                        </p>
 
-                        <button
-                          type="button"
-                          onClick={() => setVoiceReply((v) => !v)}
-                          className="inline-flex items-center gap-2 rounded-full px-3.5 py-2 text-xs font-medium bg-white/[0.06] border border-white/[0.1] text-white/75 hover:text-white cursor-pointer min-h-[40px]"
-                          aria-label="Toggle spoken reply"
-                        >
-                          {voiceReply ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
-                          <span>{voiceReply ? 'Voice On' : 'Muted'}</span>
-                        </button>
+                        <div className="flex flex-wrap items-center justify-center lg:justify-start gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setWakeWordEnabled((v) => !v)}
+                            className={`inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium transition cursor-pointer min-h-[40px] ${
+                              wakeWordEnabled
+                                ? 'bg-sky-500/20 border border-sky-400/50 text-sky-700 dark:text-sky-200'
+                                : 'viku-soft text-[var(--viku-fg)] hover:opacity-85'
+                            }`}
+                          >
+                            {wakeWordEnabled ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />}
+                            <span>{wakeWordEnabled ? 'Hey Viku: On' : 'Enable Hey Viku'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={handleEnableNotifications}
+                            className={`inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium transition cursor-pointer min-h-[40px] ${
+                              notifEnabled
+                                ? 'bg-emerald-500/15 border border-emerald-400/40 text-emerald-700 dark:text-emerald-200'
+                                : 'viku-soft text-[var(--viku-fg)] hover:opacity-85'
+                            }`}
+                          >
+                            <Bell className="h-3.5 w-3.5" />
+                            <span>{notifEnabled ? 'Notifications On' : 'Notifications'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setVoiceReply((v) => !v)}
+                            className="viku-soft inline-flex items-center gap-2 rounded-full px-3.5 py-2 text-xs font-medium text-[var(--viku-fg)] hover:opacity-85 cursor-pointer min-h-[40px]"
+                            aria-label="Toggle spoken reply"
+                          >
+                            {voiceReply ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+                            <span>{voiceReply ? 'Voice On' : 'Muted'}</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </section>
+                  </section>
+                ) : (
+                  <section className="viku-card rounded-3xl p-4 sm:p-5 flex flex-col h-[380px] sm:h-[430px]">
+                    <div className="flex items-center justify-between pb-3 mb-3 border-b border-[var(--viku-border)]">
+                      <div className="flex items-center gap-2">
+                        <span className={`h-2.5 w-2.5 rounded-full ${phase === 'thinking' || phase === 'listening' ? 'bg-sky-400 animate-pulse' : 'bg-emerald-400'}`} />
+                        <span className="text-sm font-semibold text-[var(--viku-fg)]">Viku Chat</span>
+                      </div>
+                      <span className="text-[11px] text-[var(--viku-muted)]">{phaseLabel}</span>
+                    </div>
+
+                    <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+                      {history.length === 0 ? (
+                        <div className="h-full flex flex-col items-center justify-center text-center px-4">
+                          <MessageSquare className="h-8 w-8 text-[var(--viku-muted)] opacity-50 mb-2" />
+                          <p className="text-sm font-medium text-[var(--viku-fg)]">Start a conversation</p>
+                          <p className="text-xs text-[var(--viku-muted)] mt-1 max-w-xs">
+                            Type or speak in Hindi, English, or Hinglish — ask questions, add tasks, log expenses, or trigger routines.
+                          </p>
+                        </div>
+                      ) : (
+                        history.map((msg) => {
+                          const isUser = msg.role === 'user';
+                          const time = new Date(msg.timestamp).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          });
+                          return (
+                            <div
+                              key={msg.id}
+                              className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                            >
+                              <div
+                                className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                                  msg.error
+                                    ? 'bg-rose-500/15 border border-rose-400/35 text-rose-700 dark:text-rose-200'
+                                    : isUser
+                                    ? 'bg-gradient-to-tr from-sky-600 to-violet-600 text-white'
+                                    : 'viku-soft text-[var(--viku-fg)]'
+                                }`}
+                              >
+                                <p>{msg.text}</p>
+                                {msg.actions && msg.actions.some((a) => a.launchUrl) && (
+                                  <div className="flex flex-wrap gap-2 mt-2 pt-2 border-t border-white/15">
+                                    {msg.actions
+                                      .filter((a) => a.launchUrl)
+                                      .map((a, i) => (
+                                        <a
+                                          key={i}
+                                          href={a.launchUrl}
+                                          target={a.launchUrl?.startsWith('tel:') || a.launchUrl?.startsWith('sms:') ? undefined : '_blank'}
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 rounded-full bg-white/90 text-[#06070B] px-3 py-1 text-[11px] font-semibold"
+                                        >
+                                          <span>{a.launchLabel || 'Open'}</span>
+                                          <ExternalLink className="h-3 w-3" />
+                                        </a>
+                                      ))}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 mt-1 px-1 text-[10px] text-[var(--viku-muted)]">
+                                <span className="font-mono-num">{time}</span>
+                                {!isUser && !msg.error && (
+                                  <button
+                                    type="button"
+                                    onClick={() => speakResponse(msg.text)}
+                                    className="inline-flex items-center gap-1 hover:text-[var(--viku-fg)] cursor-pointer"
+                                  >
+                                    <Volume2 className="h-3 w-3" />
+                                    <span>Speak</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                      {phase === 'thinking' && (
+                        <div className="flex items-start">
+                          <div className="viku-soft rounded-2xl px-4 py-2.5 text-xs text-[var(--viku-muted)] animate-pulse">
+                            Viku is thinking...
+                          </div>
+                        </div>
+                      )}
+                      <div ref={chatEndRef} />
+                    </div>
+                  </section>
+                )}
 
                 {(toastError || speech.speechError) && (
-                  <div className="rounded-2xl bg-rose-500/12 border border-rose-400/35 px-4 py-3 text-xs text-rose-200 flex items-center justify-between gap-3">
+                  <div className="rounded-2xl bg-rose-500/12 border border-rose-400/35 px-4 py-3 text-xs text-rose-700 dark:text-rose-200 flex items-center justify-between gap-3">
                     <span>{toastError || speech.speechError}</span>
                     <button
                       type="button"
@@ -1080,7 +1480,7 @@ export default function App() {
                         setToastError(null);
                         speech.setSpeechError(null);
                       }}
-                      className="text-rose-200/70 hover:text-white cursor-pointer shrink-0"
+                      className="opacity-75 hover:opacity-100 cursor-pointer shrink-0 font-medium"
                     >
                       Dismiss
                     </button>
@@ -1090,7 +1490,7 @@ export default function App() {
                 <section className="space-y-3">
                   <form
                     onSubmit={handleTextSubmit}
-                    className="flex items-center gap-2 rounded-2xl bg-[#0E1118] border border-white/[0.1] p-2 focus-within:border-violet-400/60 transition-colors"
+                    className="viku-card flex items-center gap-2 rounded-2xl p-2 focus-within:border-violet-400/70 transition-colors"
                   >
                     <button
                       type="button"
@@ -1099,7 +1499,7 @@ export default function App() {
                       className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition cursor-pointer ${
                         phase === 'listening'
                           ? 'bg-gradient-to-tr from-blue-500 via-violet-500 to-rose-400 text-white'
-                          : 'bg-white/[0.06] text-white/80 hover:bg-white/[0.12]'
+                          : 'viku-soft text-[var(--viku-fg)] hover:opacity-80'
                       }`}
                     >
                       <Mic className="h-4 w-4" />
@@ -1108,13 +1508,13 @@ export default function App() {
                       type="text"
                       value={inputText}
                       onChange={(e) => setInputText(e.target.value)}
-                      placeholder='Bolo ya likho: "song chala", "call Rahul", "YouTube open kr"...'
-                      className="flex-1 bg-transparent px-2 text-sm text-white placeholder:text-white/35 focus:outline-none min-w-0"
+                      placeholder='Bolo ya likho: "song chala", "add task gym", "500 lunch expense"...'
+                      className="flex-1 bg-transparent px-2 text-sm text-[var(--viku-fg)] placeholder:text-[var(--viku-muted)] focus:outline-none min-w-0"
                     />
                     <button
                       type="submit"
                       disabled={!inputText.trim() || phase === 'thinking'}
-                      className="flex h-11 px-4 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-white text-xs font-semibold text-[#06070B] hover:bg-white/90 disabled:opacity-35 transition cursor-pointer"
+                      className="flex h-11 px-4 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[var(--viku-fg)] text-xs font-semibold text-[var(--viku-bg)] hover:opacity-90 disabled:opacity-35 transition cursor-pointer"
                     >
                       <Send className="h-3.5 w-3.5" />
                       <span className="hidden sm:inline">Send</span>
@@ -1122,7 +1522,7 @@ export default function App() {
                   </form>
 
                   <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-                    <div className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.04]">
+                    <div className="flex items-center gap-1 p-1 rounded-xl viku-soft">
                       {(['Hinglish', 'Hindi', 'English'] as const).map((lang) => (
                         <button
                           key={lang}
@@ -1130,8 +1530,8 @@ export default function App() {
                           onClick={() => setLanguage(lang)}
                           className={`px-3 py-1.5 rounded-lg font-medium transition cursor-pointer ${
                             language === lang
-                              ? 'bg-white text-[#06070B]'
-                              : 'text-white/55 hover:text-white'
+                              ? 'bg-[var(--viku-fg)] text-[var(--viku-bg)]'
+                              : 'text-[var(--viku-muted)] hover:text-[var(--viku-fg)]'
                           }`}
                         >
                           {lang}
@@ -1143,7 +1543,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => getNativeBridge()?.openVoiceSettings?.()}
-                        className="text-sky-300/85 hover:text-sky-200 underline underline-offset-4 transition-colors cursor-pointer"
+                        className="text-sky-600 dark:text-sky-300/85 hover:underline underline-offset-4 transition-colors cursor-pointer"
                       >
                         HD Voice Settings
                       </button>
@@ -1151,7 +1551,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setNeuralVoice((v) => !v)}
-                        className="text-white/50 hover:text-white/85 transition-colors cursor-pointer"
+                        className="text-[var(--viku-muted)] hover:text-[var(--viku-fg)] transition-colors cursor-pointer"
                       >
                         Voice mode: {neuralVoice ? 'Human HD' : 'Device Fast'}
                       </button>
@@ -1175,8 +1575,8 @@ export default function App() {
                           }}
                           className={`px-3 py-1.5 rounded-full text-[11px] font-medium transition cursor-pointer ${
                             active
-                              ? 'bg-violet-500/25 border border-violet-400/55 text-violet-100'
-                              : 'bg-white/[0.04] border border-white/[0.08] text-white/60 hover:text-white hover:bg-white/[0.08]'
+                              ? 'bg-violet-500/20 border border-violet-400/55 text-violet-700 dark:text-violet-100'
+                              : 'viku-soft text-[var(--viku-muted)] hover:text-[var(--viku-fg)]'
                           }`}
                         >
                           {opt.label}
@@ -1186,19 +1586,19 @@ export default function App() {
                   </div>
                 </section>
 
-                {(lastReply || lastAction) && (
-                  <section className="rounded-2xl bg-[#0D1017] border border-white/[0.09] p-5 space-y-3">
-                    <div className="flex items-center justify-between gap-2 text-xs text-white/45">
-                      <span className="text-violet-300 font-medium">Viku</span>
+                {convoMode === 'voice' && (lastReply || lastAction) && (
+                  <section className="viku-card rounded-2xl p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2 text-xs text-[var(--viku-muted)]">
+                      <span className="text-violet-600 dark:text-violet-300 font-medium">Viku</span>
                       {lastAction && <span>{lastAction.summary}</span>}
                     </div>
-                    <p className="text-base text-white/95 leading-relaxed">{lastReply}</p>
+                    <p className="text-base text-[var(--viku-fg)] leading-relaxed">{lastReply}</p>
                     {lastAction?.launchUrl && (
                       <a
                         href={lastAction.launchUrl}
                         target={lastAction.launchUrl.startsWith('tel:') || lastAction.launchUrl.startsWith('sms:') ? undefined : '_blank'}
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-[#06070B] hover:bg-white/90 transition"
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[var(--viku-fg)] px-4 py-2 text-xs font-semibold text-[var(--viku-bg)] hover:opacity-90 transition"
                       >
                         <span>{lastAction.launchLabel || 'Open'}</span>
                         <ExternalLink className="h-3.5 w-3.5" />
@@ -1207,12 +1607,12 @@ export default function App() {
                   </section>
                 )}
 
-                <section className="space-y-3.5 pt-2 border-t border-white/[0.07]">
+                <section className="space-y-3.5 pt-2 border-t border-[var(--viku-border)]">
                   <div className="flex items-baseline justify-between">
-                    <h2 className="font-display text-base font-semibold text-white">
+                    <h2 className="font-display text-base font-semibold text-[var(--viku-fg)]">
                       Quick Commands
                     </h2>
-                    <span className="text-xs text-white/45">Instant response</span>
+                    <span className="text-xs text-[var(--viku-muted)]">Instant response</span>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -1222,57 +1622,139 @@ export default function App() {
                         type="button"
                         onClick={() => sendCommand(q.command, 'quick')}
                         disabled={phase === 'thinking'}
-                        className="group rounded-2xl bg-white/[0.03] border border-white/[0.07] p-3.5 text-left hover:bg-white/[0.07] hover:border-white/[0.14] active:scale-[0.98] transition cursor-pointer disabled:opacity-50 min-h-[72px] flex flex-col justify-between"
+                        className="group viku-card rounded-2xl p-3.5 text-left hover:opacity-90 active:scale-[0.98] transition cursor-pointer disabled:opacity-50 min-h-[72px] flex flex-col justify-between"
                       >
-                        <span className="text-xs font-medium text-white/90 group-hover:text-white leading-snug">
+                        <span className="text-xs font-medium text-[var(--viku-fg)] leading-snug">
                           {q.label}
                         </span>
-                        <span className="text-[11px] text-white/40">{q.hint}</span>
+                        <span className="text-[11px] text-[var(--viku-muted)]">{q.hint}</span>
                       </button>
                     ))}
                   </div>
                 </section>
-              </>
+              </div>
+            )}
+
+            {activeTab === 'planner' && (
+              <PlannerPanel
+                tasks={tasks}
+                events={events}
+                expenses={expenses}
+                privateNotes={privateNotes}
+                onAddTask={(title, priority, due) =>
+                  setTasks((prev) => [{ id: `tk-${Date.now()}`, title, priority, due, done: false, createdAt: Date.now() }, ...prev])
+                }
+                onToggleTask={(id) =>
+                  setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, done: !t.done } : t)))
+                }
+                onDeleteTask={(id) => setTasks((prev) => prev.filter((t) => t.id !== id))}
+                onAddEvent={(ev) =>
+                  setEvents((prev) => [{ id: `ev-${Date.now()}`, ...ev }, ...prev])
+                }
+                onDeleteEvent={(id) => setEvents((prev) => prev.filter((e) => e.id !== id))}
+                onAddExpense={(exp) =>
+                  setExpenses((prev) => [{ id: `ex-${Date.now()}`, ...exp }, ...prev])
+                }
+                onDeleteExpense={(id) => setExpenses((prev) => prev.filter((e) => e.id !== id))}
+                onAddPrivateNote={(note) => setPrivateNotes((prev) => [note, ...prev])}
+                onDeletePrivateNote={(id) => setPrivateNotes((prev) => prev.filter((n) => n.id !== id))}
+              />
+            )}
+
+            {activeTab === 'studio' && (
+              <AIStudioPanel
+                language={language}
+                onSpeakText={(txt) => speakResponse(txt)}
+              />
             )}
 
             {activeTab === 'controls' && (
-              <ControlsPanel
-                device={device}
-                contacts={contacts}
-                timers={timers}
-                alarms={alarms}
-                notes={notes}
-                onToggleSetting={(key) => {
-                  setDevice((d) => ({ ...d, [key]: !d[key] }));
-                  pushNotification('Setting updated', `${key.toUpperCase()} toggled`);
-                }}
-                onAdjustLevel={(target, value) =>
-                  setDevice((d) => ({ ...d, [target]: value }))
-                }
-                onAddContact={(name, phone) => {
-                  setContacts((prev) => [
-                    { id: `c-${Date.now()}`, name, phone },
-                    ...prev,
-                  ]);
-                  pushNotification('Contact saved', `${name} · ${phone}`);
-                }}
-                onDeleteContact={(id) =>
-                  setContacts((prev) => prev.filter((c) => c.id !== id))
-                }
-                onToggleTimer={(id) =>
-                  setTimers((prev) =>
-                    prev.map((t) => (t.id === id ? { ...t, isRunning: !t.isRunning } : t))
-                  )
-                }
-                onDeleteTimer={(id) => setTimers((prev) => prev.filter((t) => t.id !== id))}
-                onToggleAlarm={(id) =>
-                  setAlarms((prev) =>
-                    prev.map((a) => (a.id === id ? { ...a, enabled: !a.enabled } : a))
-                  )
-                }
-                onDeleteAlarm={(id) => setAlarms((prev) => prev.filter((a) => a.id !== id))}
-                onDeleteNote={(id) => setNotes((prev) => prev.filter((n) => n.id !== id))}
-              />
+              <div className="space-y-8">
+                <ControlsPanel
+                  device={device}
+                  contacts={contacts}
+                  timers={timers}
+                  alarms={alarms}
+                  notes={notes}
+                  onToggleSetting={(key) => {
+                    setDevice((d) => ({ ...d, [key]: !d[key] }));
+                    pushNotification('Setting updated', `${key.toUpperCase()} toggled`);
+                  }}
+                  onAdjustLevel={(target, value) =>
+                    setDevice((d) => ({ ...d, [target]: value }))
+                  }
+                  onAddContact={(name, phone) => {
+                    setContacts((prev) => [
+                      { id: `c-${Date.now()}`, name, phone },
+                      ...prev,
+                    ]);
+                    pushNotification('Contact saved', `${name} · ${phone}`);
+                  }}
+                  onDeleteContact={(id) =>
+                    setContacts((prev) => prev.filter((c) => c.id !== id))
+                  }
+                  onToggleTimer={(id) =>
+                    setTimers((prev) =>
+                      prev.map((t) => (t.id === id ? { ...t, isRunning: !t.isRunning } : t))
+                    )
+                  }
+                  onDeleteTimer={(id) => setTimers((prev) => prev.filter((t) => t.id !== id))}
+                  onToggleAlarm={(id) =>
+                    setAlarms((prev) =>
+                      prev.map((a) => (a.id === id ? { ...a, enabled: !a.enabled } : a))
+                    )
+                  }
+                  onDeleteAlarm={(id) => setAlarms((prev) => prev.filter((a) => a.id !== id))}
+                  onDeleteNote={(id) => setNotes((prev) => prev.filter((n) => n.id !== id))}
+                />
+
+                <AssistantExtrasPanel
+                  contacts={contacts}
+                  smartDevices={smartDevices}
+                  routines={routines}
+                  memory={memory}
+                  personality={personality}
+                  privacy={privacy}
+                  onToggleEmergency={(id) =>
+                    setContacts((prev) =>
+                      prev.map((c) => (c.id === id ? { ...c, emergency: !c.emergency } : c))
+                    )
+                  }
+                  onToggleSmartDevice={(id) =>
+                    setSmartDevices((prev) =>
+                      prev.map((d) => (d.id === id ? { ...d, on: !d.on } : d))
+                    )
+                  }
+                  onSetSmartDeviceValue={(id, value) =>
+                    setSmartDevices((prev) =>
+                      prev.map((d) => (d.id === id ? { ...d, value } : d))
+                    )
+                  }
+                  onAddRoutine={(rt) =>
+                    setRoutines((prev) => [{ id: `rt-${Date.now()}`, ...rt }, ...prev])
+                  }
+                  onDeleteRoutine={(id) => setRoutines((prev) => prev.filter((r) => r.id !== id))}
+                  onRunRoutine={handleRunRoutine}
+                  onAddMemory={(key, value) =>
+                    setMemory((prev) => [{ id: `m-${Date.now()}`, key, value, updatedAt: Date.now() }, ...prev])
+                  }
+                  onDeleteMemory={(id) => setMemory((prev) => prev.filter((m) => m.id !== id))}
+                  onSetPersonality={setPersonality}
+                  onSetPrivacy={(next) => setPrivacy((p) => ({ ...p, ...next }))}
+                  onClearAllData={() => {
+                    localStorage.removeItem(STORAGE_KEY);
+                    setHistory([]);
+                    setNotes([]);
+                    setPrivateNotes([]);
+                    setTasks([]);
+                    setEvents([]);
+                    setExpenses([]);
+                    setMemory([]);
+                    setContacts([]);
+                    pushNotification('Data cleared', 'All local Viku records were deleted.');
+                  }}
+                />
+              </div>
             )}
 
             {activeTab === 'history' && (
@@ -1289,12 +1771,48 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Bottom Thumb-Zone Tab Bar (3 crisp tabs) */}
+      {/* Sensitive Action Permission & Confirmation Card */}
+      {pendingConfirm && (
+        <div className="fixed inset-x-4 bottom-20 md:bottom-6 md:left-auto md:right-6 md:max-w-sm z-50 viku-card rounded-2xl p-4 shadow-2xl space-y-3 border border-amber-400/50">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold">Confirm Sensitive Action</p>
+              <p className="text-xs opacity-70 mt-0.5">{pendingConfirm.summary}</p>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setPendingConfirm(null)}
+              className="viku-soft px-3.5 py-1.5 rounded-full text-xs font-medium cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const confirmed: VikuActionCall = {
+                  ...pendingConfirm,
+                  args: { ...pendingConfirm.args, __confirmed: true },
+                };
+                setPendingConfirm(null);
+                applyActions([confirmed]);
+              }}
+              className="px-4 py-1.5 rounded-full bg-emerald-500 text-white text-xs font-semibold hover:bg-emerald-400 cursor-pointer"
+            >
+              Allow & Execute
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Bottom Thumb-Zone Tab Bar (5 crisp tabs) */}
       <nav
         aria-label="Primary navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#080A10]/94 backdrop-blur-xl border-t border-white/[0.08] pb-safe"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--viku-bg)]/94 backdrop-blur-xl border-t border-[var(--viku-border)] pb-safe"
       >
-        <div className="grid grid-cols-3 h-16 items-center">
+        <div className="grid grid-cols-5 h-16 items-center">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -1304,7 +1822,7 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveTab(item.id)}
                 className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors cursor-pointer ${
-                  active ? 'text-white' : 'text-white/45'
+                  active ? 'text-sky-400' : 'opacity-50'
                 }`}
               >
                 <Icon className="h-5 w-5" />

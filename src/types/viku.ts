@@ -83,6 +83,67 @@ export interface VikuNote {
   createdAt: number;
 }
 
+export interface PrivateNoteItem {
+  id: string;
+  title: string;
+  salt: string;
+  iv: string;
+  ciphertext: string;
+  createdAt: number;
+}
+
+export interface TaskItem {
+  id: string;
+  title: string;
+  due?: string;
+  priority: 'low' | 'medium' | 'high';
+  done: boolean;
+  createdAt: number;
+}
+
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  date: string;
+  time: string;
+  kind: 'event' | 'birthday' | 'reminder';
+  notes?: string;
+}
+
+export interface ExpenseItem {
+  id: string;
+  label: string;
+  amount: number;
+  currency: string;
+  category: 'Food' | 'Travel' | 'Bills' | 'Shopping' | 'Health' | 'Other';
+  date: string;
+}
+
+export interface SmartDevice {
+  id: string;
+  name: string;
+  room: string;
+  type: 'light' | 'ac' | 'fan' | 'plug' | 'lock';
+  on: boolean;
+  value?: number;
+}
+
+export interface CustomRoutine {
+  id: string;
+  name: string;
+  triggerPhrase: string;
+  steps: string[];
+  schedule?: string;
+  enabled: boolean;
+}
+
+export interface MemoryItem {
+  id: string;
+  key: string;
+  value: string;
+  updatedAt: number;
+}
+
 export interface VikuActionCall {
   name:
     | 'open_app'
@@ -94,6 +155,9 @@ export interface VikuActionCall {
     | 'make_call'
     | 'play_music'
     | 'take_note'
+    | 'add_task'
+    | 'add_event'
+    | 'add_expense'
     | 'search_web'
     | 'get_device_status'
     | 'none';
@@ -101,6 +165,7 @@ export interface VikuActionCall {
   launchUrl?: string;
   launchLabel?: string;
   summary: string;
+  sensitive?: boolean;
 }
 
 export interface ConversationEntry {
@@ -109,7 +174,7 @@ export interface ConversationEntry {
   text: string;
   timestamp: number;
   actions?: VikuActionCall[];
-  source?: 'voice' | 'text' | 'quick';
+  source?: 'voice' | 'text' | 'quick' | 'routine';
   error?: boolean;
 }
 
@@ -127,6 +192,7 @@ export interface VikuContact {
   id: string;
   name: string;
   phone: string;
+  emergency?: boolean;
 }
 
 export interface VikuApiResponse {
@@ -136,6 +202,23 @@ export interface VikuApiResponse {
 }
 
 export type VikuVoiceId = 'Zephyr' | 'Kore' | 'Puck' | 'Charon';
+export type AssistantPersonality = 'Friendly' | 'Professional' | 'Playful' | 'Concise';
+export type ThemeMode = 'dark' | 'light';
+export type ConversationMode = 'voice' | 'chat';
 
-export type WorkspaceTab = 'assistant' | 'controls' | 'history';
-export type IslandMode = 'compact' | 'listening' | 'thinking' | 'speaking' | 'action' | 'timer' | 'music' | 'notification';
+export type WorkspaceTab = 'assistant' | 'planner' | 'studio' | 'controls' | 'history';
+export type IslandMode =
+  | 'compact'
+  | 'listening'
+  | 'thinking'
+  | 'speaking'
+  | 'action'
+  | 'timer'
+  | 'music'
+  | 'notification';
+
+export interface PrivacyPrefs {
+  confirmSensitiveActions: boolean;
+  saveHistory: boolean;
+  allowMemory: boolean;
+}

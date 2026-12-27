@@ -6,18 +6,35 @@
     --font-display: 'Outfit', system-ui, sans-serif;
     --font-body: 'Plus Jakarta Sans', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+    --viku-bg: #F4F6FB;
+    --viku-surface: #FFFFFF;
+    --viku-surface-soft: rgba(15, 23, 42, 0.04);
+    --viku-border: rgba(15, 23, 42, 0.1);
+    --viku-fg: #0B1020;
+    --viku-muted: rgba(11, 16, 32, 0.6);
+  }
+
+  .dark {
+    --viku-bg: #06070B;
+    --viku-surface: #0E1118;
+    --viku-surface-soft: rgba(255, 255, 255, 0.04);
+    --viku-border: rgba(255, 255, 255, 0.09);
+    --viku-fg: #F5F7FA;
+    --viku-muted: rgba(245, 247, 250, 0.6);
   }
 
   html {
-    background-color: #06070B;
-    color: #F5F7FA;
+    background-color: var(--viku-bg);
+    color: var(--viku-fg);
     font-family: var(--font-body);
     -webkit-tap-highlight-color: transparent;
   }
 
   body {
     overflow-x: hidden;
-    background-color: #06070B;
+    background-color: var(--viku-bg);
+    color: var(--viku-fg);
+    transition: background-color 220ms ease, color 220ms ease;
   }
 
   h1, h2, h3, .font-display {
@@ -28,6 +45,16 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
+}
+
+.viku-card {
+  background-color: var(--viku-surface);
+  border: 1px solid var(--viku-border);
+}
+
+.viku-soft {
+  background-color: var(--viku-surface-soft);
+  border: 1px solid var(--viku-border);
 }
 
 /* Signature Siri-style edge glow aurora */
@@ -145,16 +172,17 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(148, 163, 184, 0.25);
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+  background: rgba(148, 163, 184, 0.42);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .viku-aurora-border,
   .viku-island-ring,
+  .viku-siri-edge,
   .viku-shimmer::after {
     animation: none;
   }
