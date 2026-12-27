@@ -41,7 +41,7 @@ class VikuForegroundService : Service() {
         var uiCallback: ((type: String, value: String, level: Float) -> Unit)? = null
 
         private val WAKE_REGEX = Regex(
-            "\\b(?:hey|hi|ok|okay|hello|sun|suno|oye)?\\s*(?:viku|vicku|viko|veku|biku|weku|vicky)\\b[,:\\s]*",
+            "(?:\\b(?:hey|hay|he|hi|ok|okay|hello|sun|suno|oye|a)?\\s*(?:viku|vicku|vikku|viko|veku|biku|weku|vicky|vee\\s*ku|bi\\s*ku|vi\\s*ku)\\b|(?:हे|है|ओके|सुन|सुनो|अरे)?\\s*(?:विकू|विकु|वीकू|वीकु|बिकू))[,:\\s]*",
             RegexOption.IGNORE_CASE
         )
 
@@ -66,6 +66,9 @@ class VikuForegroundService : Service() {
     private var isManualSession = false
     private var isSpeaking = false
     private var lastPartialText = ""
+    private var wakeTriggeredThisCycle = false
+    private var preferOnDevice = true
+    private var consecutiveBgErrors = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -73,7 +76,7 @@ class VikuForegroundService : Service() {
         createNotificationChannel()
         voiceEngine = VikuVoiceEngine(this)
         val prefs = getSharedPreferences("viku_prefs", Context.MODE_PRIVATE)
-        wakeWordEnabled = prefs.getBoolean("wake_word_enabled", false)
+        wakeWordEnabled = prefs.getBoolean("wake_word_enabled", true)
         voiceEngine.setPersona(
             prefs.getString("voice_id", "Zephyr") ?: "Zephyr",
             prefs.getString("voice_lang", "Hinglish") ?: "Hinglish"
@@ -86,7 +89,7 @@ class VikuForegroundService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Viku:WakeWordLock").apply {
                 setReferenceCounted(false)
-                acquire(60 * 60 * 1000L)
+                acquire(2 * 60 * 60 * 1000L)
             }
         } catch (_: Exception) {}
     }
@@ -120,14 +123,19 @@ class VikuForegroundService : Service() {
             ACTION_PAUSE_BG -> {
                 isPausedForActivity = true
                 isManualSession = false
+                wakeTriggeredThisCycle = false
                 destroyRecognizer()
                 VikuDynamicIslandService.hide(this)
                 return START_STICKY
             }
             ACTION_RESUME_BG -> {
                 isPausedForActivity = false
+                val prefs = getSharedPreferences("viku_prefs", Context.MODE_PRIVATE)
+                wakeWordEnabled = prefs.getBoolean("wake_word_enabled", wakeWordEnabled)
+                ensureForeground()
                 if (wakeWordEnabled && !isSpeaking && !isAppVisible) {
                     acquireWakeLock()
+                    updateNotification("Listening for \"Hey Viku\"")
                     scheduleBgListen(450L)
                 }
                 return START_STICKY
@@ -154,9 +162,10 @@ class VikuForegroundService : Service() {
                     VikuDynamicIslandService.hide(this)
                     if (isForegroundStarted) updateNotification("Tap \"Ask Viku\" anytime")
                 } else {
+                    consecutiveBgErrors = 0
                     ensureForeground()
                     acquireWakeLock()
-                    updateNotification("Say \"Hey Viku\" anytime")
+                    updateNotification("Listening for \"Hey Viku\"")
                     if (!isAppVisible && !isPausedForActivity) {
                         scheduleBgListen(350L)
                     }
@@ -209,7 +218,7 @@ class VikuForegroundService : Service() {
 
     private fun ensureForeground() {
         val notif = buildNotification(
-            if (wakeWordEnabled) "Say \"Hey Viku\" anytime" else "Tap \"Ask Viku\" anytime"
+            if (wakeWordEnabled) "Listening for \"Hey Viku\"" else "Tap \"Ask Viku\" anytime"
         )
         if (!isForegroundStarted) {
             try {
@@ -230,6 +239,7 @@ class VikuForegroundService : Service() {
 
     private val bgListenRunnable = Runnable {
         if (wakeWordEnabled && !isAppVisible && !isPausedForActivity && !isSpeaking) {
+            acquireWakeLock()
             startBgRecognizer(manual = false)
         }
     }
@@ -242,8 +252,50 @@ class VikuForegroundService : Service() {
         }
     }
 
+    private fun createRecognizerForMode(manual: Boolean): SpeechRecognizer? {
+        // Prefer Android 12+ On-Device SpeechRecognizer for background wake-word:
+        // zero beep, lower latency, works even without hammering online servers!
+        if (!manual && preferOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                if (SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+                    return SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                }
+            } catch (_: Exception) {}
+        }
+        return if (SpeechRecognizer.isRecognitionAvailable(this)) {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } else {
+            null
+        }
+    }
+
+    private fun triggerWakeFromBackground(heard: String) {
+        if (wakeTriggeredThisCycle) return
+        wakeTriggeredThisCycle = true
+        consecutiveBgErrors = 0
+        lastPartialText = ""
+        try { speechRecognizer?.destroy() } catch (_: Exception) {}
+        speechRecognizer = null
+
+        VikuVoiceEngine.playSiriChime(rising = true)
+        val cmd = heard.replace(WAKE_REGEX, "").trim()
+        if (cmd.length >= 3) {
+            handleBackgroundCommand(cmd)
+        } else {
+            // Instant Siri flow: hear "Hey Viku" -> respond "Haan, bolo!" -> immediately listen for command!
+            if (!isAppVisible) {
+                VikuDynamicIslandService.show(
+                    this@VikuForegroundService, "listening", "Haan, bolo...", 0L
+                )
+            }
+            speakBg("Haan, bolo!") {
+                wakeTriggeredThisCycle = false
+                handler.postDelayed({ startBgRecognizer(manual = true) }, 180L)
+            }
+        }
+    }
+
     private fun startBgRecognizer(manual: Boolean) {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
         if (!manual && (isAppVisible || isPausedForActivity || isSpeaking || !wakeWordEnabled)) return
 
         handler.post {
@@ -251,13 +303,20 @@ class VikuForegroundService : Service() {
                 speechRecognizer?.destroy()
                 speechRecognizer = null
                 lastPartialText = ""
+                wakeTriggeredThisCycle = false
 
-                val rec = SpeechRecognizer.createSpeechRecognizer(this)
+                val rec = createRecognizerForMode(manual)
+                if (rec == null) {
+                    updateNotification("Voice service unavailable on this phone")
+                    return@post
+                }
                 speechRecognizer = rec
                 isManualSession = manual
 
                 rec.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        consecutiveBgErrors = 0
+                    }
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(rmsdB: Float) {}
                     override fun onBufferReceived(buffer: ByteArray?) {}
@@ -269,22 +328,42 @@ class VikuForegroundService : Service() {
                             ?.firstOrNull()?.trim() ?: return
                         if (heard.isEmpty()) return
                         lastPartialText = heard
-                        if (manual && !isAppVisible) {
-                            VikuDynamicIslandService.show(
-                                this@VikuForegroundService, "listening", heard, 0L
-                            )
-                        } else if (!manual && WAKE_REGEX.containsMatchIn(heard) && !isAppVisible) {
+
+                        if (manual) {
+                            if (!isAppVisible) {
+                                VikuDynamicIslandService.show(
+                                    this@VikuForegroundService, "listening", heard, 0L
+                                )
+                            }
+                            return
+                        }
+
+                        if (WAKE_REGEX.containsMatchIn(heard) && !wakeTriggeredThisCycle) {
                             val cmd = heard.replace(WAKE_REGEX, "").trim()
-                            VikuDynamicIslandService.show(
-                                this@VikuForegroundService,
-                                "listening",
-                                cmd.ifBlank { "Haan, bolo..." },
-                                0L
-                            )
+                            if (!isAppVisible) {
+                                VikuDynamicIslandService.show(
+                                    this@VikuForegroundService,
+                                    "listening",
+                                    cmd.ifBlank { "Haan, bolo..." },
+                                    0L
+                                )
+                            }
+                            // If user only said "Hey Viku", wake up INSTANTLY without waiting for silence timeout!
+                            if (cmd.isEmpty()) {
+                                handler.postDelayed({
+                                    if (!wakeTriggeredThisCycle && !isSpeaking && !isAppVisible) {
+                                        val latest = lastPartialText
+                                        if (latest.isNotEmpty() && WAKE_REGEX.containsMatchIn(latest)) {
+                                            triggerWakeFromBackground(latest)
+                                        }
+                                    }
+                                }, 420L)
+                            }
                         }
                     }
 
                     override fun onResults(results: Bundle?) {
+                        if (wakeTriggeredThisCycle) return
                         val heard = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()?.trim().orEmpty().ifBlank { lastPartialText }
@@ -305,19 +384,7 @@ class VikuForegroundService : Service() {
                         }
 
                         if (heard.isNotEmpty() && WAKE_REGEX.containsMatchIn(heard)) {
-                            VikuVoiceEngine.playSiriChime(rising = true)
-                            val cmd = heard.replace(WAKE_REGEX, "").trim()
-                            if (cmd.isNotEmpty()) {
-                                handleBackgroundCommand(cmd)
-                            } else {
-                                // True Siri flow: hear "Hey Viku" -> speak "Haan, bolo!" -> immediately listen for command!
-                                VikuDynamicIslandService.show(
-                                    this@VikuForegroundService, "listening", "Haan, bolo...", 0L
-                                )
-                                speakBg("Haan, bolo!") {
-                                    handler.postDelayed({ startBgRecognizer(manual = true) }, 160L)
-                                }
-                            }
+                            triggerWakeFromBackground(heard)
                             return
                         }
 
@@ -325,6 +392,7 @@ class VikuForegroundService : Service() {
                     }
 
                     override fun onError(error: Int) {
+                        if (wakeTriggeredThisCycle) return
                         val fallback = lastPartialText
                         lastPartialText = ""
                         speechRecognizer?.destroy()
@@ -341,7 +409,36 @@ class VikuForegroundService : Service() {
                             return
                         }
 
-                        val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1800L else 800L
+                        // Recover wake phrase captured in partial results even if Google returned NO_MATCH/TIMEOUT!
+                        if (fallback.isNotEmpty() && WAKE_REGEX.containsMatchIn(fallback)) {
+                            triggerWakeFromBackground(fallback)
+                            return
+                        }
+
+                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                            updateNotification("Allow Microphone permission for Hey Viku")
+                            return
+                        }
+
+                        consecutiveBgErrors += 1
+                        // If on-device recognizer repeatedly fails (missing offline pack), toggle to standard recognizer
+                        if (consecutiveBgErrors >= 3 && (
+                                error == SpeechRecognizer.ERROR_CLIENT ||
+                                    error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                                    error == SpeechRecognizer.ERROR_AUDIO
+                                )
+                        ) {
+                            preferOnDevice = !preferOnDevice
+                            consecutiveBgErrors = 0
+                        }
+
+                        val delay = when (error) {
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 2200L
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 550L
+                            else -> 1800L
+                        }
                         scheduleBgListen(delay)
                     }
 
@@ -351,13 +448,20 @@ class VikuForegroundService : Service() {
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-IN")
                     putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    if (!manual && preferOnDevice) {
+                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                    }
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (manual) 1400L else 1000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (manual) 1100L else 750L)
                 }
                 rec.startListening(intent)
             } catch (_: Exception) {
-                scheduleBgListen(1500L)
+                preferOnDevice = !preferOnDevice
+                scheduleBgListen(1600L)
             }
         }
     }

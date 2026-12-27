@@ -449,6 +449,9 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val prefs = getSharedPreferences("viku_prefs", MODE_PRIVATE)
+        wakeWordWanted = prefs.getBoolean("wake_word_enabled", true)
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -537,6 +540,12 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(webView)
         requestRuntimePermissions()
+        // Pre-anchor microphone foreground service while Activity is visible (required by Android 14/15)
+        if (wakeWordWanted && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            sendServiceAction(VikuForegroundService.ACTION_SET_WAKE) {
+                putExtra(VikuForegroundService.EXTRA_WAKE_ENABLED, true)
+            }
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -568,9 +577,31 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         VikuForegroundService.isAppVisible = false
         stopForegroundRecognition()
-        // Resume background wake-word listening when user leaves Viku (only if enabled)
-        if (wakeWordWanted) {
+        val shouldListenBg = wakeWordWanted ||
+            getSharedPreferences("viku_prefs", MODE_PRIVATE).getBoolean("wake_word_enabled", false)
+        if (shouldListenBg) {
+            wakeWordWanted = true
             sendServiceAction(VikuForegroundService.ACTION_RESUME_BG)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 101) {
+            val micGranted = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (micGranted && wakeWordWanted) {
+                ensureOverlayPermissionOnce()
+                requestBatteryExemptionOnce()
+                sendServiceAction(VikuForegroundService.ACTION_SET_WAKE) {
+                    putExtra(VikuForegroundService.EXTRA_WAKE_ENABLED, true)
+                }
+            }
         }
     }
 

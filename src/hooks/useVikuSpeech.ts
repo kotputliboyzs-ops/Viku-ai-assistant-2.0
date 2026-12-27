@@ -36,7 +36,7 @@ interface UseVikuSpeechOptions {
   onSpeakDone?: () => void;
 }
 
-const WAKE_REGEX = /\b(?:hey|hi|ok|okay|hello|sun|suno|oye)?\s*(?:viku|vicku|viko|veku|biku|weku)\b[,:\s]*/i;
+const WAKE_REGEX = /(?:\b(?:hey|hay|he|hi|ok|okay|hello|sun|suno|oye|a)?\s*(?:viku|vicku|vikku|viko|veku|biku|weku|vicky|vee\s*ku|bi\s*ku|vi\s*ku)\b|(?:हे|है|ओके|सुन|सुनो|अरे)?\s*(?:विकू|विकु|वीकू|वीकु|बिकू))[,:\s]*/i;
 
 export function useVikuSpeech({
   language,

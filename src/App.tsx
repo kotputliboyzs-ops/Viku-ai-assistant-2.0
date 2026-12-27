@@ -174,6 +174,79 @@ function playChime(type: 'wake' | 'done' | 'alarm') {
   }
 }
 
+function pickBestHumanVoice(
+  voices: SpeechSynthesisVoice[],
+  targetLang: string,
+  voiceId: VikuVoiceId
+): SpeechSynthesisVoice | undefined {
+  if (!voices.length) return undefined;
+  const wantMale = voiceId === 'Puck' || voiceId === 'Charon';
+  const langLower = targetLang.toLowerCase();
+  const baseLang = langLower.split('-')[0];
+
+  let best: SpeechSynthesisVoice | undefined;
+  let bestScore = -999;
+
+  for (const v of voices) {
+    const name = v.name.toLowerCase();
+    const vLang = v.lang.toLowerCase();
+    let score = 0;
+
+    if (vLang === langLower) score += 45;
+    else if (vLang.startsWith(baseLang)) score += 28;
+    else if (vLang.startsWith('en-in')) score += 24;
+    else if (vLang.startsWith('hi')) score += 20;
+    else if (vLang.startsWith('en-')) score += 8;
+
+    // Strongly favor neural/natural/online/Apple/Google HD voices
+    if (/natural|neural|wavenet|chirp|online/.test(name)) score += 60;
+    if (/microsoft\s+(neerja|swara|prabhat|madhur|aria|jenny|ava|guy|ryan)/.test(name)) score += 45;
+    if (/google\s+(हिन्दी|hindi|uk english female|us english|indian)/.test(name)) score += 35;
+    if (/(samantha|karen|moira|lekha|veena|rishi|daniel|tessa|serena|siri)/.test(name)) score += 35;
+    if (/enhanced|premium/.test(name)) score += 30;
+    if (/espeak|mbrola|festival|compact/.test(name)) score -= 80;
+
+    // Soft gender match
+    const looksMale = /\b(male|prabhat|madhur|rishi|guy|ryan|daniel|david|mark|alex)\b/.test(name);
+    const looksFemale = /\b(female|neerja|swara|lekha|veena|samantha|aria|jenny|ava|karen|moira|tessa|serena)\b/.test(name);
+    if (wantMale && looksMale) score += 16;
+    if (!wantMale && looksFemale) score += 16;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = v;
+    }
+  }
+  return best;
+}
+
+function schedulePcm16(
+  ctx: AudioContext,
+  bytes: Uint8Array,
+  sampleRate: number,
+  startAt: number,
+  activeSources: Set<AudioBufferSourceNode>
+): { nextStartAt: number; lastNode: AudioBufferSourceNode | null } {
+  const sampleCount = Math.floor(bytes.byteLength / 2);
+  if (sampleCount <= 0) return { nextStartAt: startAt, lastNode: null };
+  const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+  const buffer = ctx.createBuffer(1, sampleCount, sampleRate);
+  const channel = buffer.getChannelData(0);
+  for (let i = 0; i < sampleCount; i++) {
+    channel[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  const when = Math.max(ctx.currentTime + 0.015, startAt);
+  activeSources.add(source);
+  source.onended = () => {
+    activeSources.delete(source);
+  };
+  source.start(when);
+  return { nextStartAt: when + buffer.duration, lastNode: source };
+}
+
 export default function App() {
   const initial = useMemo(() => loadSaved(), []);
   const isOnline = useOnlineStatus();
@@ -189,7 +262,9 @@ export default function App() {
   const [language, setLanguage] = useState<'Hinglish' | 'Hindi' | 'English'>(
     initial.language || 'Hinglish'
   );
-  const [wakeWordEnabled, setWakeWordEnabled] = useState(initial.wakeWordEnabled ?? false);
+  const [wakeWordEnabled, setWakeWordEnabled] = useState(
+    initial.wakeWordEnabled ?? isAndroidApk()
+  );
   const [voiceReply, setVoiceReply] = useState(initial.voiceReply ?? true);
   // Default to warm, human Siri-like Gemini 3.8 TTS voice
   const [neuralVoice, setNeuralVoice] = useState(initial.neuralVoice ?? true);
@@ -225,7 +300,13 @@ export default function App() {
   const [toastError, setToastError] = useState<string | null>(null);
 
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const pcmSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const ttsStreamAbortRef = useRef<AbortController | null>(null);
+  const pcmCacheRef = useRef<Map<string, Uint8Array>>(new Map());
   const ttsCacheRef = useRef<Map<string, string>>(new Map());
+  const ttsCooldownUntilRef = useRef<number>(0);
+  const speakTokenRef = useRef<number>(0);
   const actionTimerRef = useRef<number | null>(null);
   const notifTimerRef = useRef<number | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
@@ -236,6 +317,17 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
   }, [theme]);
+
+  // Preload browser speech voices immediately so fallback never picks a blank/robotic default
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    window.speechSynthesis.getVoices();
+    const handleVoices = () => window.speechSynthesis.getVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', handleVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', handleVoices);
+    };
+  }, []);
 
   // Auto-scroll chat thread to newest message
   useEffect(() => {
@@ -450,7 +542,21 @@ export default function App() {
   }, [wakeWordEnabled]);
 
   const stopSpeaking = useCallback(() => {
+    speakTokenRef.current += 1;
     getNativeBridge()?.stopSpeaking?.();
+    if (ttsStreamAbortRef.current) {
+      ttsStreamAbortRef.current.abort();
+      ttsStreamAbortRef.current = null;
+    }
+    for (const src of pcmSourcesRef.current) {
+      try {
+        src.onended = null;
+        src.stop();
+      } catch {
+        // ignore already stopped
+      }
+    }
+    pcmSourcesRef.current.clear();
     if (activeAudioRef.current) {
       activeAudioRef.current.pause();
       activeAudioRef.current = null;
@@ -464,6 +570,24 @@ export default function App() {
     pauseForSpeech: () => {},
   });
 
+  const getAudioContext = useCallback((): AudioContext | null => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = new AudioCtx();
+      }
+      if (audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      return audioCtxRef.current;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const speakResponse = useCallback(
     async (text: string, overrideVoice?: VikuVoiceId) => {
       if (!voiceReply && !overrideVoice) {
@@ -476,20 +600,22 @@ export default function App() {
       }
 
       stopSpeaking();
+      const token = speakTokenRef.current;
       speechRef.current.pauseForSpeech(true);
       setPhase('speaking');
 
       const finish = () => {
+        if (speakTokenRef.current !== token) return;
         speechRef.current.pauseForSpeech(false);
         setPhase((cur) => (cur === 'speaking' ? 'idle' : cur));
       };
 
       const browserSpeak = () => {
+        if (speakTokenRef.current !== token) return;
         const native = getNativeBridge();
         if (native?.speak) {
           native.setVoicePersona?.(overrideVoice || voiceId, language);
           native.speak(text);
-          // Exact speak_done event ends 'speaking' phase; safety cap prevents stuck UI
           window.setTimeout(finish, Math.max(2500, Math.min(9000, text.length * 95)));
           return;
         }
@@ -500,14 +626,14 @@ export default function App() {
         const utter = new SpeechSynthesisUtterance(text);
         const targetLang = language === 'Hindi' ? 'hi-IN' : language === 'English' ? 'en-US' : 'en-IN';
         utter.lang = targetLang;
-        const voices = window.speechSynthesis.getVoices();
-        const preferred =
-          voices.find((v) => /natural|neural|neerja|swara|samantha|google.*hindi|rishi|veena/i.test(v.name)) ||
-          voices.find((v) => v.lang.toLowerCase().startsWith(targetLang.toLowerCase())) ||
-          voices.find((v) => v.lang.toLowerCase().startsWith('en-in'));
-        if (preferred) utter.voice = preferred;
-        utter.rate = 0.99;
-        utter.pitch = 1.03;
+        const chosenVoice = pickBestHumanVoice(
+          window.speechSynthesis.getVoices(),
+          targetLang,
+          overrideVoice || voiceId
+        );
+        if (chosenVoice) utter.voice = chosenVoice;
+        utter.rate = 0.96;
+        utter.pitch = 1.0;
         utter.onend = finish;
         utter.onerror = finish;
         window.speechSynthesis.speak(utter);
@@ -519,60 +645,162 @@ export default function App() {
         const langCode = language === 'Hindi' ? 'hi-IN' : language === 'English' ? 'en-US' : 'en-IN';
         const cacheKey = `${chosenVoice}|${langCode}|${text.trim().toLowerCase()}`;
 
-        const playDataUrl = async (dataUrl: string) => {
-          const audio = new Audio(dataUrl);
-          activeAudioRef.current = audio;
-          audio.onended = finish;
-          audio.onerror = () => {
-            activeAudioRef.current = null;
+        const playCachedPcm = (pcm: Uint8Array) => {
+          const ctx = getAudioContext();
+          if (!ctx) {
             browserSpeak();
-          };
-          await audio.play();
+            return;
+          }
+          const { lastNode } = schedulePcm16(ctx, pcm, 24000, ctx.currentTime + 0.015, pcmSourcesRef.current);
+          if (lastNode) {
+            lastNode.onended = () => {
+              pcmSourcesRef.current.delete(lastNode);
+              finish();
+            };
+          } else {
+            finish();
+          }
         };
+
+        const cachedPcm = pcmCacheRef.current.get(cacheKey);
+        if (cachedPcm) {
+          playCachedPcm(cachedPcm);
+          return;
+        }
 
         const cachedUrl = ttsCacheRef.current.get(cacheKey);
         if (cachedUrl) {
           try {
-            await playDataUrl(cachedUrl);
+            const audio = new Audio(cachedUrl);
+            activeAudioRef.current = audio;
+            audio.onended = finish;
+            audio.onerror = () => {
+              activeAudioRef.current = null;
+              browserSpeak();
+            };
+            await audio.play();
             return;
           } catch {
-            // fall through to refetch/fallback
+            // fall through to streaming
           }
         }
 
+        if (Date.now() < ttsCooldownUntilRef.current) {
+          browserSpeak();
+          return;
+        }
+
+        const abortController = new AbortController();
+        ttsStreamAbortRef.current = abortController;
+
         try {
-          const resp = await fetch('/api/tts', {
+          const resp = await fetch('/api/tts/stream', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: abortController.signal,
             body: JSON.stringify({
               text,
               voice: chosenVoice,
               language: langCode,
             }),
           });
-          if (!resp.ok) throw new Error('TTS unavailable');
-          const data = (await resp.json()) as { audioBase64?: string; mimeType?: string };
-          if (!data.audioBase64) throw new Error('Empty audio');
 
-          const dataUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
-          if (text.length <= 100) {
-            if (ttsCacheRef.current.size > 40) {
-              const firstKey = ttsCacheRef.current.keys().next().value;
-              if (firstKey) ttsCacheRef.current.delete(firstKey);
+          if (speakTokenRef.current !== token) return;
+
+          const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+          if (!resp.ok || contentType.includes('application/json')) {
+            const data = (await resp.json().catch(() => ({}))) as {
+              retryAfterSec?: number;
+            };
+            if (data.retryAfterSec && data.retryAfterSec > 0) {
+              ttsCooldownUntilRef.current = Date.now() + Math.min(18, data.retryAfterSec) * 1000;
             }
-            ttsCacheRef.current.set(cacheKey, dataUrl);
+            browserSpeak();
+            return;
           }
-          await playDataUrl(dataUrl);
+
+          // Progressive low-latency PCM 24kHz playback
+          const ctx = getAudioContext();
+          const reader = resp.body?.getReader();
+          if (!ctx || !reader) {
+            browserSpeak();
+            return;
+          }
+
+          let nextStartAt = ctx.currentTime + 0.03;
+          let lastNode: AudioBufferSourceNode | null = null;
+          let carry: Uint8Array | null = null;
+          const allChunks: Uint8Array[] = [];
+          let totalBytes = 0;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (speakTokenRef.current !== token) return;
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+
+            let combined = value;
+            if (carry && carry.byteLength > 0) {
+              combined = new Uint8Array(carry.byteLength + value.byteLength);
+              combined.set(carry, 0);
+              combined.set(value, carry.byteLength);
+              carry = null;
+            }
+
+            const usableLen = combined.byteLength - (combined.byteLength % 2);
+            if (usableLen < combined.byteLength) {
+              carry = combined.slice(usableLen);
+            }
+
+            if (usableLen > 0) {
+              const slice = combined.subarray(0, usableLen);
+              allChunks.push(slice.slice());
+              totalBytes += usableLen;
+              const scheduled = schedulePcm16(ctx, slice, 24000, nextStartAt, pcmSourcesRef.current);
+              nextStartAt = scheduled.nextStartAt;
+              if (scheduled.lastNode) lastNode = scheduled.lastNode;
+            }
+          }
+
+          if (text.length <= 180 && totalBytes > 0) {
+            const merged = new Uint8Array(totalBytes);
+            let offset = 0;
+            for (const c of allChunks) {
+              merged.set(c, offset);
+              offset += c.byteLength;
+            }
+            if (pcmCacheRef.current.size > 60) {
+              const firstKey = pcmCacheRef.current.keys().next().value;
+              if (firstKey) pcmCacheRef.current.delete(firstKey);
+            }
+            pcmCacheRef.current.set(cacheKey, merged);
+          }
+
+          if (lastNode) {
+            lastNode.onended = () => {
+              pcmSourcesRef.current.delete(lastNode!);
+              finish();
+            };
+          } else {
+            browserSpeak();
+          }
           return;
-        } catch {
+        } catch (err: unknown) {
+          if ((err as { name?: string })?.name === 'AbortError' || speakTokenRef.current !== token) {
+            return;
+          }
           browserSpeak();
           return;
+        } finally {
+          if (ttsStreamAbortRef.current === abortController) {
+            ttsStreamAbortRef.current = null;
+          }
         }
       }
 
       browserSpeak();
     },
-    [language, neuralVoice, stopSpeaking, voiceId, voiceReply]
+    [getAudioContext, language, neuralVoice, stopSpeaking, voiceId, voiceReply]
   );
 
   const applyActions = useCallback(
@@ -930,7 +1158,7 @@ export default function App() {
         }
 
         setLiveTranscript('');
-        await speakResponse(data.speakText || data.reply);
+        void speakResponse(data.speakText || data.reply);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Could not reach Viku server.';
         setToastError(msg);

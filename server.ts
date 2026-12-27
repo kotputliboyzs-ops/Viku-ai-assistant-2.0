@@ -362,6 +362,7 @@ Action rules:
       model: 'gemini-3.5-flash-lite',
       input: prompt,
       system_instruction: systemInstruction,
+      generation_config: { thinking_level: 'minimal' },
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -646,12 +647,174 @@ const TTS_STYLES: Record<string, string> = {
     'Smooth, grounded, reassuring calm voice — quiet confidence, relaxed human rhythm, warm natural warmth like a personal concierge, never monotone.',
 };
 
+type TtsModelId = 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+
+const TTS_MODELS: TtsModelId[] = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+const ttsModelState: Record<TtsModelId, { recentCalls: number[]; cooldownUntil: number }> = {
+  'gemini-3.8-flash-lite-tts': { recentCalls: [], cooldownUntil: 0 },
+  'gemini-3.8-flash-tts': { recentCalls: [], cooldownUntil: 0 },
+};
+
 const ttsCache = new Map<string, { audioBase64: string; mimeType: string }>();
+const ttsPcmCache = new Map<string, Buffer>();
+
+function parseRetrySeconds(message: string): number {
+  const m = message.match(/retry in\s+(\d+(?:\.\d+)?)\s*s/i);
+  if (m) return Math.max(5, Math.min(65, Math.ceil(Number(m[1]))));
+  return 20;
+}
+
+function getAvailableTtsModels(now: number): { models: TtsModelId[]; minRetrySec: number } {
+  const windowMs = 62_000;
+  const available: TtsModelId[] = [];
+  let minRetrySec = 60;
+
+  for (const model of TTS_MODELS) {
+    const st = ttsModelState[model];
+    while (st.recentCalls.length > 0 && now - st.recentCalls[0] > windowMs) {
+      st.recentCalls.shift();
+    }
+    if (now < st.cooldownUntil) {
+      minRetrySec = Math.min(minRetrySec, Math.max(2, Math.ceil((st.cooldownUntil - now) / 1000)));
+      continue;
+    }
+    if (st.recentCalls.length >= 3) {
+      const wait = Math.max(2, Math.ceil((st.recentCalls[0] + windowMs - now) / 1000));
+      minRetrySec = Math.min(minRetrySec, wait);
+      continue;
+    }
+    available.push(model);
+  }
+  return { models: available, minRetrySec: available.length ? 0 : Math.max(3, minRetrySec) };
+}
+
+function markTtsCall(model: TtsModelId, now: number) {
+  ttsModelState[model].recentCalls.push(now);
+}
+
+function markTtsCooldown(model: TtsModelId, retrySec: number) {
+  ttsModelState[model].cooldownUntil = Date.now() + retrySec * 1000;
+}
+
+// Low-latency real-time streaming HD human voice (raw 24kHz mono 16-bit LE PCM)
+app.post('/api/tts/stream', async (req: Request, res: Response) => {
+  if (!process.env.GEMINI_API_KEY) {
+    res.json({ fallback: true, reason: 'missing_key', retryAfterSec: 60 });
+    return;
+  }
+
+  const { text, voice = 'Zephyr', language = 'en-IN' } = req.body as {
+    text?: string;
+    voice?: string;
+    language?: string;
+  };
+
+  const cleanText = typeof text === 'string' ? text.trim().slice(0, 320) : '';
+  if (!cleanText) {
+    res.status(400).json({ error: 'Text is required.' });
+    return;
+  }
+
+  const safeVoice = Object.prototype.hasOwnProperty.call(TTS_STYLES, voice) ? voice : 'Zephyr';
+  const cacheKey = `${safeVoice}|${language}|${cleanText.toLowerCase()}`;
+  const cachedPcm = ttsPcmCache.get(cacheKey);
+  if (cachedPcm) {
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('X-TTS-Format', 'pcm-24000');
+    res.setHeader('X-TTS-Cached', '1');
+    res.end(cachedPcm);
+    return;
+  }
+
+  const now = Date.now();
+  const { models, minRetrySec } = getAvailableTtsModels(now);
+  if (!models.length) {
+    res.json({ fallback: true, reason: 'rate_limited', retryAfterSec: minRetrySec });
+    return;
+  }
+
+  let headersSent = false;
+  let lastRetry = 15;
+
+  for (const model of models) {
+    try {
+      markTtsCall(model, Date.now());
+      const stream = await audioAi.interactions.create({
+        model,
+        input: [
+          {
+            type: 'text',
+            text: cleanText,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: TTS_STYLES[safeVoice],
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [{ language, voice: safeVoice }],
+        },
+        stream: true,
+        store: false,
+      });
+
+      const chunks: Buffer[] = [];
+      for await (const event of stream) {
+        if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
+          const buf = Buffer.from(event.delta.data, 'base64');
+          if (buf.length === 0) continue;
+          if (!headersSent) {
+            headersSent = true;
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('X-TTS-Format', 'pcm-24000');
+            res.setHeader('X-TTS-Model', model);
+          }
+          chunks.push(buf);
+          res.write(buf);
+        }
+      }
+
+      if (headersSent) {
+        if (cleanText.length <= 180 && chunks.length > 0) {
+          if (ttsPcmCache.size > 120) {
+            const firstKey = ttsPcmCache.keys().next().value;
+            if (firstKey) ttsPcmCache.delete(firstKey);
+          }
+          ttsPcmCache.set(cacheKey, Buffer.concat(chunks));
+        }
+        res.end();
+        return;
+      }
+    } catch (err: unknown) {
+      const errorObj = err as { status?: number; message?: string };
+      const message = String(errorObj?.message || '');
+      const isRateLimit = errorObj?.status === 429 || /429|rate limit|quota/i.test(message);
+      if (isRateLimit) {
+        lastRetry = parseRetrySeconds(message);
+        markTtsCooldown(model, lastRetry);
+      } else {
+        console.warn(`[Viku TTS Stream Fallback: ${model}]`, message);
+        markTtsCooldown(model, 12);
+      }
+      if (headersSent) {
+        res.end();
+        return;
+      }
+      // Seamlessly try the next HD Gemini TTS model before falling back
+    }
+  }
+
+  res.json({ fallback: true, reason: 'rate_limited', retryAfterSec: Math.min(lastRetry, 20) });
+});
 
 app.post('/api/tts', async (req: Request, res: Response) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
+      res.json({ fallback: true, reason: 'missing_key', retryAfterSec: 60 });
       return;
     }
 
@@ -675,52 +838,74 @@ app.post('/api/tts', async (req: Request, res: Response) => {
       return;
     }
 
-    const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text: cleanText,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style: TTS_STYLES[safeVoice],
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [{ language, voice: safeVoice }],
-      },
-      store: false,
-    });
-
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
-      res.status(502).json({ error: 'No audio returned from TTS model.' });
+    const { models, minRetrySec } = getAvailableTtsModels(Date.now());
+    if (!models.length) {
+      res.json({ fallback: true, reason: 'rate_limited', retryAfterSec: minRetrySec });
       return;
     }
 
-    const payload = {
-      audioBase64: audio.data,
-      mimeType: audio.mime_type || 'audio/wav',
-    };
+    let lastRetry = 15;
+    for (const model of models) {
+      try {
+        markTtsCall(model, Date.now());
+        const interaction = await audioAi.interactions.create({
+          model,
+          input: [
+            {
+              type: 'text',
+              text: cleanText,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style: TTS_STYLES[safeVoice],
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [{ language, voice: safeVoice }],
+          },
+          store: false,
+        });
 
-    if (cleanText.length <= 90) {
-      if (ttsCache.size > 60) {
-        const firstKey = ttsCache.keys().next().value;
-        if (firstKey) ttsCache.delete(firstKey);
+        const audio = interaction.output_audio;
+        if (!audio?.data) continue;
+
+        const payload = {
+          audioBase64: audio.data,
+          mimeType: audio.mime_type || 'audio/wav',
+        };
+
+        if (cleanText.length <= 180) {
+          if (ttsCache.size > 120) {
+            const firstKey = ttsCache.keys().next().value;
+            if (firstKey) ttsCache.delete(firstKey);
+          }
+          ttsCache.set(cacheKey, payload);
+        }
+
+        res.json(payload);
+        return;
+      } catch (err: unknown) {
+        const errorObj = err as { status?: number; message?: string };
+        const message = String(errorObj?.message || '');
+        const isRateLimit = errorObj?.status === 429 || /429|rate limit|quota/i.test(message);
+        if (isRateLimit) {
+          lastRetry = parseRetrySeconds(message);
+          markTtsCooldown(model, lastRetry);
+        } else {
+          console.warn(`[Viku TTS Fallback: ${model}]`, message);
+          markTtsCooldown(model, 12);
+        }
       }
-      ttsCache.set(cacheKey, payload);
     }
 
-    res.json(payload);
+    res.json({ fallback: true, reason: 'rate_limited', retryAfterSec: Math.min(lastRetry, 20) });
   } catch (err: unknown) {
-    const errorObj = err as { status?: number; message?: string };
-    const status = typeof errorObj?.status === 'number' && errorObj.status >= 400 ? errorObj.status : 500;
-    console.error('[Viku TTS Error]', errorObj?.message);
-    res.status(status).json({ error: errorObj?.message || 'TTS generation failed.' });
+    const message = err instanceof Error ? err.message : 'TTS generation failed.';
+    console.warn('[Viku TTS Fallback]', message);
+    res.json({ fallback: true, reason: 'tts_unavailable', retryAfterSec: 15 });
   }
 });
 
