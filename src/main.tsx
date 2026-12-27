@@ -3,7 +3,11 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 
-if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+const isBundledAndroid =
+  typeof window !== 'undefined' &&
+  window.location.hostname === 'appassets.androidplatform.net';
+
+if (!isBundledAndroid && typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   registerSW({ immediate: true });
 }
 

@@ -13,6 +13,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies & build Viku UI offline bundle
+        run: |
+          npm install --no-audit --no-fund
+          npx vite build --base=./
+          rm -rf android/app/src/main/assets/www
+          mkdir -p android/app/src/main/assets/www
+          cp -r dist/* android/app/src/main/assets/www/
+          if [ -d "src/assets" ]; then
+            mkdir -p android/app/src/main/assets/www/src/assets
+            cp -r src/assets/* android/app/src/main/assets/www/src/assets/
+          fi
+
       - name: Copy Viku launcher icons
         run: |
           mkdir -p android/app/src/main/res/mipmap-mdpi
@@ -37,14 +54,28 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK
+      - name: Generate release keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore android/viku-release.jks \
+            -alias viku \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass vikuassistant -keypass vikuassistant \
+            -dname "CN=Viku Assistant, OU=Mobile, O=Viku, L=India, S=IN, C=IN"
+
+      - name: Build Signed Release Android APK
         working-directory: android
         env:
-          VIKU_APP_URL: ${{ vars.VIKU_APP_URL || 'https://ais-pre-pujuxc6wrpemr4i6j7wmsb-252265984078.asia-northeast1.run.app' }}
-        run: gradle assembleDebug --no-daemon
+          VIKU_KEYSTORE_PATH: viku-release.jks
+          VIKU_KEYSTORE_PASS: vikuassistant
+          VIKU_KEY_ALIAS: viku
+          VIKU_KEY_PASS: vikuassistant
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk Viku.apk
 
-      - name: Upload Viku APK
+      - name: Upload Viku.apk
         uses: actions/upload-artifact@v4
         with:
-          name: viku-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: Viku-Android-APK
+          path: android/Viku.apk

@@ -39,6 +39,7 @@ import {
 } from './types/viku';
 import { matchFastCommand } from './utils/fastCommands';
 import { musicEngine } from './utils/musicEngine';
+import { autoLaunchUrl, getNativeBridge } from './utils/nativeBridge';
 
 const STORAGE_KEY = 'viku_state_v3';
 
@@ -342,6 +343,12 @@ export default function App() {
       };
 
       const browserSpeak = () => {
+        const native = getNativeBridge();
+        if (native?.speak) {
+          native.speak(text);
+          window.setTimeout(finish, Math.max(1200, text.length * 60));
+          return;
+        }
         if (!('speechSynthesis' in window)) {
           finish();
           return;
@@ -362,7 +369,8 @@ export default function App() {
         window.speechSynthesis.speak(utter);
       };
 
-      if (neuralVoice || overrideVoice) {
+      const isBundledApk = window.location.hostname === 'appassets.androidplatform.net';
+      if (!isBundledApk && (neuralVoice || overrideVoice)) {
         const chosenVoice = overrideVoice || voiceId;
         const langCode = language === 'Hindi' ? 'hi-IN' : language === 'English' ? 'en-US' : 'en-IN';
         const cacheKey = `${chosenVoice}|${langCode}|${text.trim().toLowerCase()}`;
@@ -427,6 +435,7 @@ export default function App() {
     (actions: VikuActionCall[]) => {
       if (!actions.length) return;
       const primary = actions[0];
+      const native = getNativeBridge();
       setLastAction(primary);
       setActionBannerVisible(true);
       if (actionTimerRef.current) window.clearTimeout(actionTimerRef.current);
@@ -439,6 +448,10 @@ export default function App() {
             if (APP_MAP[appId]) {
               setDevice((d) => ({ ...d, activeApp: appId }));
             }
+            if (native) {
+              native.openApp(appId, act.launchUrl || APP_MAP[appId]?.webUrl || '');
+              native.showIsland('speaking', act.summary);
+            }
             pushNotification(`Opening ${act.args.appName || appId}`, act.summary, {
               launchUrl: act.launchUrl,
               appId: APP_MAP[appId] ? appId : undefined,
@@ -449,6 +462,10 @@ export default function App() {
             const key = String(act.args.setting || 'wifi') as SettingKey;
             const enabled = Boolean(act.args.enabled);
             setDevice((d) => ({ ...d, [key]: enabled }));
+            if (native && key === 'torch') {
+              native.setTorch(enabled);
+              native.showIsland('speaking', act.summary);
+            }
             pushNotification('Setting updated', act.summary);
             break;
           }
@@ -456,6 +473,9 @@ export default function App() {
             const target = act.args.target === 'brightness' ? 'brightness' : 'volume';
             const value = Math.max(0, Math.min(100, Math.round(Number(act.args.value ?? 50))));
             setDevice((d) => ({ ...d, [target]: value }));
+            if (native && target === 'volume') {
+              native.setVolume(value);
+            }
             pushNotification('Level adjusted', act.summary);
             break;
           }
@@ -475,6 +495,7 @@ export default function App() {
                 ...prev,
               ].slice(0, 5)
             );
+            native?.showIsland('speaking', act.summary);
             pushNotification('Timer started', act.summary);
             break;
           }
@@ -485,14 +506,27 @@ export default function App() {
               { id: `a-${Date.now()}`, time, label, enabled: true },
               ...prev,
             ]);
+            if (native) {
+              const [hStr, mStr] = time.split(':');
+              native.setAlarm(Number(hStr) || 7, Number(mStr) || 0, label);
+              native.showIsland('speaking', `Alarm ${time}`);
+            }
             pushNotification('Alarm set', `${time} · ${label}`);
             break;
           }
           case 'send_message': {
+            autoLaunchUrl(act.launchUrl);
             pushNotification('Message ready', act.summary, { launchUrl: act.launchUrl });
             break;
           }
           case 'make_call': {
+            const num = String(act.args.number || '');
+            if (native && num) {
+              native.makeCall(num);
+              native.showIsland('speaking', act.summary);
+            } else {
+              autoLaunchUrl(act.launchUrl);
+            }
             pushNotification('Call', act.summary, { launchUrl: act.launchUrl });
             break;
           }
@@ -512,6 +546,7 @@ export default function App() {
               const track = musicEngine.start(query || undefined, device.volume);
               setDevice((d) => ({ ...d, nowPlaying: track }));
             }
+            native?.showIsland('speaking', act.summary);
             pushNotification('Music', act.summary, { launchUrl: act.launchUrl });
             break;
           }
@@ -526,6 +561,9 @@ export default function App() {
             break;
           }
           case 'search_web': {
+            if (native && act.launchUrl) {
+              native.openUrl(act.launchUrl);
+            }
             pushNotification('Search ready', act.summary, { launchUrl: act.launchUrl });
             break;
           }
@@ -577,7 +615,32 @@ export default function App() {
         return;
       }
 
-      // 2. Ultra-fast single-pass Gemini call for natural / complex requests
+      // 2. Inside bundled offline APK with no backend server, handle Google search directly
+      if (window.location.hostname === 'appassets.androidplatform.net') {
+        const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(cmd)}`;
+        const msg =
+          language === 'English'
+            ? `Searching "${cmd}" on Google.`
+            : `"${cmd}" Google par search kar rahi hoon.`;
+        const action: VikuActionCall = {
+          name: 'search_web',
+          args: { query: cmd, platform: 'google' },
+          launchUrl: searchUrl,
+          launchLabel: 'Open Google',
+          summary: `Search: "${cmd}"`,
+        };
+        setLastReply(msg);
+        setHistory((prev) => [
+          ...prev,
+          { id: `a-${Date.now()}`, role: 'assistant', text: msg, timestamp: Date.now(), actions: [action] },
+        ]);
+        applyActions([action]);
+        setLiveTranscript('');
+        speakResponse(msg);
+        return;
+      }
+
+      // 3. Ultra-fast single-pass Gemini call for natural / complex requests
       setPhase('thinking');
       try {
         const res = await fetch('/api/viku', {

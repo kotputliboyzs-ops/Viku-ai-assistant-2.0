@@ -3,8 +3,6 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val vikuUrl: String = (System.getenv("VIKU_APP_URL") ?: "https://ais-pre-pujuxc6wrpemr4i6j7wmsb-252265984078.asia-northeast1.run.app").trim()
-
 android {
     namespace = "com.viku.assistant"
     compileSdk = 34
@@ -13,9 +11,21 @@ android {
         applicationId = "com.viku.assistant"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
-        buildConfigField("String", "VIKU_APP_URL", "\"$vikuUrl\"")
+        versionCode = 2
+        versionName = "2.0.0"
+        buildConfigField("boolean", "BUNDLE_LOCAL_UI", "true")
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("VIKU_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank()) {
+                storeFile = rootProject.file(ksPath)
+                storePassword = System.getenv("VIKU_KEYSTORE_PASS") ?: "vikuassistant"
+                keyAlias = System.getenv("VIKU_KEY_ALIAS") ?: "viku"
+                keyPassword = System.getenv("VIKU_KEY_PASS") ?: "vikuassistant"
+            }
+        }
     }
 
     buildFeatures {
@@ -25,6 +35,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            isShrinkResources = false
+            val releaseSign = signingConfigs.getByName("release")
+            signingConfig = if (releaseSign.storeFile != null) releaseSign else signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -46,4 +59,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.1")
+    implementation("androidx.webkit:webkit:1.11.0")
 }
