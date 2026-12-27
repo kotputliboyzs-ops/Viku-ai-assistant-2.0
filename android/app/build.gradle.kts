@@ -11,8 +11,8 @@ android {
         applicationId = "com.viku.assistant"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "3.0.0"
+        versionCode = 5
+        versionName = "5.0.0"
         buildConfigField("boolean", "BUNDLE_LOCAL_UI", "true")
     }
 

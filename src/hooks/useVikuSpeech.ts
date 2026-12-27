@@ -33,6 +33,7 @@ interface UseVikuSpeechOptions {
   wakeWordEnabled: boolean;
   onCommand: (text: string) => void;
   onWakeDetected: () => void;
+  onSpeakDone?: () => void;
 }
 
 const WAKE_REGEX = /\b(?:hey|hi|ok|okay|hello|sun|suno|oye)?\s*(?:viku|vicku|viko|veku|biku|weku)\b[,:\s]*/i;
@@ -42,6 +43,7 @@ export function useVikuSpeech({
   wakeWordEnabled,
   onCommand,
   onWakeDetected,
+  onSpeakDone,
 }: UseVikuSpeechOptions) {
   const [supported, setSupported] = useState(true);
   const [isListening, setIsListening] = useState(false);
@@ -54,12 +56,14 @@ export function useVikuSpeech({
   const wakeEnabledRef = useRef(wakeWordEnabled);
   const onCommandRef = useRef(onCommand);
   const onWakeRef = useRef(onWakeDetected);
+  const onSpeakDoneRef = useRef(onSpeakDone);
   const pausedForSpeakingRef = useRef(false);
   const restartTimerRef = useRef<number | null>(null);
 
   wakeEnabledRef.current = wakeWordEnabled;
   onCommandRef.current = onCommand;
   onWakeRef.current = onWakeDetected;
+  onSpeakDoneRef.current = onSpeakDone;
 
   const langCode = language === 'Hindi' ? 'hi-IN' : language === 'English' ? 'en-US' : 'en-IN';
 
@@ -127,6 +131,10 @@ export function useVikuSpeech({
         setInterimText('');
         w.__vikuNativeRms = 0;
         if (ev.value) setSpeechError(ev.value);
+        return;
+      }
+      if (ev.type === 'speak_done') {
+        onSpeakDoneRef.current?.();
       }
     };
 

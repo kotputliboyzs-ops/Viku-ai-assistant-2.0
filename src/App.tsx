@@ -61,6 +61,7 @@ interface SavedState {
   voiceReply: boolean;
   neuralVoice: boolean;
   voiceId: VikuVoiceId;
+  wakeWordEnabled: boolean;
 }
 
 function loadSaved(): Partial<SavedState> {
@@ -126,7 +127,7 @@ export default function App() {
   const [language, setLanguage] = useState<'Hinglish' | 'Hindi' | 'English'>(
     initial.language || 'Hinglish'
   );
-  const [wakeWordEnabled, setWakeWordEnabled] = useState(false);
+  const [wakeWordEnabled, setWakeWordEnabled] = useState(initial.wakeWordEnabled ?? false);
   const [voiceReply, setVoiceReply] = useState(initial.voiceReply ?? true);
   // Default to warm, human Siri-like Gemini 3.8 TTS voice
   const [neuralVoice, setNeuralVoice] = useState(initial.neuralVoice ?? true);
@@ -172,12 +173,13 @@ export default function App() {
         voiceReply,
         neuralVoice,
         voiceId,
+        wakeWordEnabled,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // ignore quota error
     }
-  }, [device, contacts, history, alarms, notes, language, voiceReply, neuralVoice, voiceId]);
+  }, [device, contacts, history, alarms, notes, language, voiceReply, neuralVoice, voiceId, wakeWordEnabled]);
 
   // Keep music engine volume synced
   useEffect(() => {
@@ -202,6 +204,10 @@ export default function App() {
       setDevice((d) => ({ ...d, battery: pct }));
     }
   }, []);
+
+  useEffect(() => {
+    getNativeBridge()?.setVoicePersona?.(voiceId, language);
+  }, [voiceId, language]);
 
   const handleToggleMusic = useCallback(() => {
     setDevice((d) => {
@@ -329,6 +335,7 @@ export default function App() {
   }, [wakeWordEnabled]);
 
   const stopSpeaking = useCallback(() => {
+    getNativeBridge()?.stopSpeaking?.();
     if (activeAudioRef.current) {
       activeAudioRef.current.pause();
       activeAudioRef.current = null;
@@ -365,8 +372,10 @@ export default function App() {
       const browserSpeak = () => {
         const native = getNativeBridge();
         if (native?.speak) {
+          native.setVoicePersona?.(overrideVoice || voiceId, language);
           native.speak(text);
-          window.setTimeout(finish, Math.max(1200, text.length * 60));
+          // Exact speak_done event ends 'speaking' phase; safety cap prevents stuck UI
+          window.setTimeout(finish, Math.max(2500, Math.min(9000, text.length * 95)));
           return;
         }
         if (!('speechSynthesis' in window)) {
@@ -736,6 +745,7 @@ export default function App() {
     wakeWordEnabled,
     onCommand: (text) => sendCommand(text, 'voice'),
     onWakeDetected: handleWakeDetected,
+    onSpeakDone: () => setPhase((cur) => (cur === 'speaking' ? 'idle' : cur)),
   });
 
   speechRef.current = { pauseForSpeech: speech.pauseForSpeech };
@@ -851,15 +861,11 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#06070B] text-[#F5F7FA] relative overflow-x-hidden">
-      {/* Siri-style screen-edge glow on mobile */}
+      {/* Siri-style animated rainbow screen-edge glow */}
       <div
         className={`lg:hidden pointer-events-none fixed inset-0 z-40 transition-opacity duration-300 ${
-          isEdgeActive ? 'opacity-100' : 'opacity-0'
+          isEdgeActive ? 'opacity-100 viku-siri-edge' : 'opacity-0'
         }`}
-        style={{
-          boxShadow:
-            'inset 0 0 0 3px rgba(167,139,250,0.72), inset 0 0 28px rgba(96,165,250,0.34)',
-        }}
       />
 
       {/* Top Navigation Bar */}
@@ -1133,13 +1139,23 @@ export default function App() {
                       ))}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setNeuralVoice((v) => !v)}
-                      className="text-white/50 hover:text-white/85 transition-colors cursor-pointer"
-                    >
-                      Voice mode: {neuralVoice ? 'Human HD' : 'Device Fast'}
-                    </button>
+                    {isAndroidApk() ? (
+                      <button
+                        type="button"
+                        onClick={() => getNativeBridge()?.openVoiceSettings?.()}
+                        className="text-sky-300/85 hover:text-sky-200 underline underline-offset-4 transition-colors cursor-pointer"
+                      >
+                        HD Voice Settings
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setNeuralVoice((v) => !v)}
+                        className="text-white/50 hover:text-white/85 transition-colors cursor-pointer"
+                      >
+                        Voice mode: {neuralVoice ? 'Human HD' : 'Device Fast'}
+                      </button>
+                    )}
                   </div>
 
                   {/* Human voice persona picker with 1-tap preview */}

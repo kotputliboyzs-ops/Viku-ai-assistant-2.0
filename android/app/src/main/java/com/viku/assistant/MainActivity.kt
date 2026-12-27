@@ -2,13 +2,19 @@ package com.viku.assistant
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -18,6 +24,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -31,7 +38,34 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var assetLoader: WebViewAssetLoader
+    private lateinit var voiceEngine: VikuVoiceEngine
     private val localStartUrl = "https://appassets.androidplatform.net/assets/www/index.html"
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var fgRecognizer: SpeechRecognizer? = null
+    private var fgListening = false
+    private var lastPartialText = ""
+    private var currentLangCode = "en-IN"
+    private var currentVoiceId = "Zephyr"
+    private var currentLanguageName = "Hinglish"
+    private var wakeWordWanted = false
+    private var triedSystemFallback = false
+
+    private val systemSpeechLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        fgListening = false
+        pushEventToWebView("rms", "", 0f)
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val heard = matches?.firstOrNull()?.trim() ?: ""
+            if (heard.isNotEmpty()) {
+                pushEventToWebView("command", heard)
+                return@registerForActivityResult
+            }
+        }
+        pushEventToWebView("state", "idle")
+    }
 
     inner class VikuBridge {
         @JavascriptInterface
@@ -88,24 +122,66 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun speak(text: String) {
-            sendServiceAction(VikuForegroundService.ACTION_SPEAK) {
-                putExtra(VikuForegroundService.EXTRA_SPEAK_TEXT, text)
+            runOnUiThread {
+                stopForegroundRecognition()
+                voiceEngine.speak(text)
             }
         }
 
         @JavascriptInterface
+        fun stopSpeaking() {
+            runOnUiThread {
+                voiceEngine.stop()
+            }
+        }
+
+        @JavascriptInterface
+        fun setVoicePersona(voiceId: String, language: String) {
+            currentVoiceId = voiceId
+            currentLanguageName = language
+            currentLangCode = when (language) {
+                "Hindi" -> "hi-IN"
+                "English" -> "en-US"
+                else -> "en-IN"
+            }
+            runOnUiThread {
+                voiceEngine.setPersona(voiceId, language)
+            }
+            sendServiceAction(VikuForegroundService.ACTION_SET_VOICE) {
+                putExtra(VikuForegroundService.EXTRA_VOICE_ID, voiceId)
+                putExtra(VikuForegroundService.EXTRA_LANG, language)
+            }
+        }
+
+        @JavascriptInterface
+        fun openVoiceSettings() {
+            VikuVoiceEngine.openSystemTtsSettings(this@MainActivity)
+        }
+
+        @JavascriptInterface
         fun startManualListen() {
-            sendServiceAction(VikuForegroundService.ACTION_LISTEN)
+            runOnUiThread {
+                startForegroundRecognition()
+            }
         }
 
         @JavascriptInterface
         fun stopListening() {
-            sendServiceAction(VikuForegroundService.ACTION_STOP_LISTEN)
+            runOnUiThread {
+                stopForegroundRecognition()
+                pushEventToWebView("state", "idle")
+            }
         }
 
         @JavascriptInterface
         fun setWakeWordEnabled(enabled: Boolean) {
-            if (enabled) ensureOverlayPermissionOnce()
+            wakeWordWanted = enabled
+            getSharedPreferences("viku_prefs", MODE_PRIVATE)
+                .edit().putBoolean("wake_word_enabled", enabled).apply()
+            if (enabled) {
+                ensureOverlayPermissionOnce()
+                requestBatteryExemptionOnce()
+            }
             sendServiceAction(VikuForegroundService.ACTION_SET_WAKE) {
                 putExtra(VikuForegroundService.EXTRA_WAKE_ENABLED, enabled)
             }
@@ -113,8 +189,195 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun startBackgroundService() {
-            sendServiceAction(null)
+            if (wakeWordWanted) {
+                sendServiceAction(null)
+            }
         }
+    }
+
+    private fun startForegroundRecognition() {
+        val hasMic = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            requestRuntimePermissions()
+            pushEventToWebView("error", "Allow Microphone permission, then tap the orb again.")
+            return
+        }
+
+        // Stop TTS and pause background service listener so Activity owns mic 100% cleanly!
+        voiceEngine.stop()
+        sendServiceActionIfRunning(VikuForegroundService.ACTION_PAUSE_BG)
+
+        lastPartialText = ""
+        triedSystemFallback = false
+        fgListening = true
+        VikuVoiceEngine.playSiriChime(rising = true)
+        pushEventToWebView("state", "listening")
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            launchSystemVoiceDialog()
+            return
+        }
+
+        // Wait 220ms after the chime before activating mic so Google Speech never aborts on speaker beep
+        handler.postDelayed({
+            if (!fgListening) return@postDelayed
+            createAndStartRecognizer()
+        }, 220L)
+    }
+
+    private fun createAndStartRecognizer() {
+        try {
+            fgRecognizer?.destroy()
+        } catch (_: Exception) {}
+        fgRecognizer = null
+
+        try {
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            fgRecognizer = recognizer
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    pushEventToWebView("state", "listening")
+                }
+
+                override fun onBeginningOfSpeech() {}
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    val norm = ((rmsdB + 2f) / 10f).coerceIn(0f, 1f)
+                    pushEventToWebView("rms", "", norm)
+                }
+
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val text = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim() ?: return
+                    if (text.isNotEmpty()) {
+                        lastPartialText = text
+                        pushEventToWebView("partial", text)
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    fgListening = false
+                    pushEventToWebView("rms", "", 0f)
+                    val heard = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                        .ifBlank { lastPartialText }
+
+                    lastPartialText = ""
+                    destroyRecognizer()
+
+                    if (heard.isNotEmpty()) {
+                        pushEventToWebView("command", heard)
+                    } else {
+                        pushEventToWebView("error", "Awaz nahi sun paayi. Dobara tap karke thoda clearly bolo.")
+                    }
+                }
+
+                override fun onError(error: Int) {
+                    val fallbackText = lastPartialText
+                    lastPartialText = ""
+                    fgListening = false
+                    pushEventToWebView("rms", "", 0f)
+                    destroyRecognizer()
+
+                    // If we already captured partial speech, execute it instead of dropping it!
+                    if (fallbackText.isNotEmpty()) {
+                        pushEventToWebView("command", fallbackText)
+                        return
+                    }
+
+                    // On OEM ROMs (Vivo/Oppo/Realme/Xiaomi) inline SpeechRecognizer sometimes returns ERROR_CLIENT/AUDIO.
+                    // Seamlessly fall back to the native Android voice dialog so listening ALWAYS works!
+                    if (!triedSystemFallback && (
+                            error == SpeechRecognizer.ERROR_CLIENT ||
+                                error == SpeechRecognizer.ERROR_AUDIO ||
+                                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                            )
+                    ) {
+                        triedSystemFallback = true
+                        launchSystemVoiceDialog()
+                        return
+                    }
+
+                    val msg = when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                            "Kuch sunai nahi diya. Orb tap karke dobara bolo."
+                        SpeechRecognizer.ERROR_NETWORK,
+                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                            "Voice recognition ke liye internet check karo."
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                            "Microphone permission Settings me allow karo."
+                        else ->
+                            "Google voice service busy ($error). Dobara tap karo."
+                    }
+                    pushEventToWebView("error", msg)
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLangCode)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, currentLangCode)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            }
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            fgListening = false
+            launchSystemVoiceDialog()
+        }
+    }
+
+    private fun launchSystemVoiceDialog() {
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLangCode)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Bolo, main sun rahi hoon...")
+            }
+            fgListening = true
+            systemSpeechLauncher.launch(intent)
+        } catch (_: Exception) {
+            fgListening = false
+            pushEventToWebView("error", "Is phone par Google Speech Recognition enable karo.")
+        }
+    }
+
+    private fun destroyRecognizer() {
+        try {
+            fgRecognizer?.destroy()
+        } catch (_: Exception) {}
+        fgRecognizer = null
+    }
+
+    private fun stopForegroundRecognition() {
+        fgListening = false
+        lastPartialText = ""
+        destroyRecognizer()
+        pushEventToWebView("rms", "", 0f)
+    }
+
+    private fun sendServiceActionIfRunning(action: String) {
+        if (!VikuForegroundService.isServiceRunning) return
+        val svc = Intent(this, VikuForegroundService::class.java).apply {
+            this.action = action
+        }
+        try { startService(svc) } catch (_: Exception) {}
     }
 
     private fun sendServiceAction(action: String?, configure: (Intent.() -> Unit)? = null) {
@@ -152,6 +415,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestBatteryExemptionOnce() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = getSystemService(android.os.PowerManager::class.java) ?: return
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                val prefs = getSharedPreferences("viku_prefs", MODE_PRIVATE)
+                if (!prefs.getBoolean("asked_battery", false)) {
+                    prefs.edit().putBoolean("asked_battery", true).apply()
+                    val intent = Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName")
+                    )
+                    try { startActivity(intent) } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
     private fun pushEventToWebView(type: String, value: String = "", level: Float = 0f) {
         if (!::webView.isInitialized) return
         val json = JSONObject().apply {
@@ -169,7 +449,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Allow Siri-style response over lock screen when triggered
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -179,6 +458,10 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = Color.parseColor("#06070B")
         window.navigationBarColor = Color.parseColor("#06070B")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        voiceEngine = VikuVoiceEngine(this) {
+            pushEventToWebView("speak_done", "")
+        }
 
         assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
@@ -273,8 +556,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         VikuForegroundService.isAppVisible = true
-        // Always hide system floating overlay while the Viku app itself is open
         VikuDynamicIslandService.hide(this)
+        // Pause background listener while app is open so foreground Activity owns mic with zero conflict!
+        sendServiceActionIfRunning(VikuForegroundService.ACTION_PAUSE_BG)
         VikuForegroundService.uiCallback = { type, value, level ->
             pushEventToWebView(type, value, level)
         }
@@ -283,6 +567,11 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         VikuForegroundService.isAppVisible = false
+        stopForegroundRecognition()
+        // Resume background wake-word listening when user leaves Viku (only if enabled)
+        if (wakeWordWanted) {
+            sendServiceAction(VikuForegroundService.ACTION_RESUME_BG)
+        }
     }
 
     private fun requestRuntimePermissions() {
@@ -304,9 +593,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        if (VikuForegroundService.uiCallback != null) {
-            VikuForegroundService.uiCallback = null
-        }
+        stopForegroundRecognition()
+        voiceEngine.shutdown()
+        VikuForegroundService.uiCallback = null
         webView.destroy()
         super.onDestroy()
     }

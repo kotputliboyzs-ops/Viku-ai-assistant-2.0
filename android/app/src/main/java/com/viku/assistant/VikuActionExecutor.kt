@@ -226,4 +226,47 @@ object VikuActionExecutor {
             ctx.startActivity(intent)
         } catch (_: Exception) {}
     }
+
+    fun setTimer(ctx: Context, seconds: Int, label: String): Boolean {
+        return try {
+            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                putExtra(AlarmClock.EXTRA_LENGTH, seconds.coerceAtLeast(5))
+                putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "Viku Timer" })
+                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun openWifiPanel(ctx: Context) {
+        try {
+            val action = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                Settings.Panel.ACTION_WIFI
+            } else {
+                Settings.ACTION_WIFI_SETTINGS
+            }
+            ctx.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {}
+    }
+
+    fun openBluetoothSettings(ctx: Context) {
+        try {
+            ctx.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {}
+    }
+
+    fun sendWhatsApp(ctx: Context, rawPhone: String, message: String): Boolean {
+        val digits = rawPhone.replace(Regex("[^0-9]"), "")
+        val waDigits = if (digits.length == 10) "91$digits" else digits
+        val url = if (waDigits.isNotEmpty()) {
+            "https://wa.me/$waDigits?text=${java.net.URLEncoder.encode(message, "UTF-8")}"
+        } else {
+            "https://wa.me/?text=${java.net.URLEncoder.encode(message, "UTF-8")}"
+        }
+        return openUrl(ctx, url)
+    }
 }

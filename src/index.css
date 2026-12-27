@@ -78,6 +78,29 @@
   animation: viku-edge-flow 4.5s ease-in-out infinite;
 }
 
+.viku-siri-edge {
+  box-shadow:
+    inset 0 0 0 3px rgba(167, 139, 250, 0.85),
+    inset 0 0 28px rgba(96, 165, 250, 0.48),
+    inset 0 0 60px rgba(244, 114, 182, 0.28);
+  animation: viku-siri-pulse 2.2s ease-in-out infinite;
+}
+
+@keyframes viku-siri-pulse {
+  0%, 100% {
+    box-shadow:
+      inset 0 0 0 3px rgba(96, 165, 250, 0.9),
+      inset 0 0 30px rgba(167, 139, 250, 0.5),
+      inset 0 0 64px rgba(244, 114, 182, 0.26);
+  }
+  50% {
+    box-shadow:
+      inset 0 0 0 4px rgba(244, 114, 182, 0.92),
+      inset 0 0 36px rgba(251, 146, 60, 0.42),
+      inset 0 0 70px rgba(96, 165, 250, 0.36);
+  }
+}
+
 .viku-island-ring {
   background: linear-gradient(
     120deg,

@@ -10,6 +10,9 @@ export interface VikuAndroidBridge {
   getBatteryPercent?: () => number;
   showIsland: (mode: string, text: string) => void;
   speak?: (text: string) => void;
+  stopSpeaking?: () => void;
+  setVoicePersona?: (voiceId: string, language: string) => void;
+  openVoiceSettings?: () => void;
   startManualListen?: () => void;
   stopListening?: () => void;
   setWakeWordEnabled?: (enabled: boolean) => void;
