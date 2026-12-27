@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#07080D"/>
+  <defs>
+    <linearGradient id="vikuRing" x1="80" y1="80" x2="432" y2="432" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="45%" stop-color="#A78BFA"/>
+      <stop offset="80%" stop-color="#F472B6"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="18" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#glow)">
+    <circle cx="256" cy="256" r="144" stroke="url(#vikuRing)" stroke-width="26" stroke-opacity="0.85"/>
+    <ellipse cx="256" cy="256" rx="154" ry="122" transform="rotate(28 256 256)" stroke="#93C5FD" stroke-width="10" stroke-opacity="0.65"/>
+    <ellipse cx="256" cy="256" rx="146" ry="118" transform="rotate(-32 256 256)" stroke="#F9A8D4" stroke-width="8" stroke-opacity="0.55"/>
+  </g>
+</svg>

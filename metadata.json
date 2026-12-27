@@ -1,0 +1,6 @@
+{
+  "name": "Viku",
+  "description": "Siri-style voice AI assistant for Android with Dynamic Island animations, background notifications, Hinglish and English voice control, and native Android Kotlin blueprint.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
